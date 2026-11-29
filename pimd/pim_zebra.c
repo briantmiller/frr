@@ -34,6 +34,7 @@
 #include "pim_ssm.h"
 #include "pim_vxlan.h"
 #include "pim_mlag.h"
+#include "pim_sand.h"
 
 #undef PIM_DEBUG_IFADDR_DUMP
 #define PIM_DEBUG_IFADDR_DUMP
@@ -424,6 +425,7 @@ static void pim_zebra_connected(struct zclient *zclient)
 #if PIM_IPV == 4
 	/* request for VxLAN BUM group addresses */
 	pim_zebra_vxlan_replay();
+	pim_sand_zebra_connected(zclient);
 #endif
 }
 
@@ -445,6 +447,7 @@ static zclient_handler *const pim_handlers[] = {
 	[ZEBRA_MLAG_PROCESS_UP] = pim_zebra_mlag_process_up,
 	[ZEBRA_MLAG_PROCESS_DOWN] = pim_zebra_mlag_process_down,
 	[ZEBRA_MLAG_FORWARD_MSG] = pim_zebra_mlag_handle_msg,
+	[ZEBRA_OPAQUE_MESSAGE] = pim_sand_opaque_handler,
 #endif
 };
 

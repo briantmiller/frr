@@ -116,7 +116,7 @@ int sand_pkt_send(struct sand_if *sif, uint8_t type, const uint8_t *body,
 
 	sif->tx_pkts++;
 	sif->tx_bytes += len;
-	if (type < 5) {
+	if (type <= SAND_PKT_MAX) {
 		sand->tx_type_pkts[type]++;
 		sand->tx_type_bytes[type] += len;
 	}
@@ -241,6 +241,14 @@ void sand_pkt_read(struct event *t)
 	n = recvmsg(sand->sock, &msg, 0);
 	if (n <= 0)
 		return;
+
+	/* Relays are unicast over forward paths and may arrive on any
+	 * interface; they say nothing about the link they came in on */
+	if (n >= SAND_HDR_LEN && buf[0] == SAND_VERSION &&
+	    buf[1] == SAND_PKT_RELAY) {
+		sand_mcast_relay_rx(buf, n);
+		return;
+	}
 
 	for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
 		if (cm->cmsg_level == IPPROTO_IP &&

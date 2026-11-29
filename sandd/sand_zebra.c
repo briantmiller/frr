@@ -16,6 +16,7 @@
 #include "routemap.h"
 
 #include "sandd/sandd.h"
+#include "sandd/sand_pim.h"
 
 DEFINE_MTYPE_STATIC(SANDD, SAND_XPFX, "SAND local prefix");
 
@@ -31,7 +32,7 @@ int sand_xpfx_cmp(const struct sand_xpfx *a, const struct sand_xpfx *b)
 /* Routes                                                               */
 /* ------------------------------------------------------------------ */
 
-void sand_zebra_route(bool add, struct sand_route *rt)
+void sand_zebra_route(bool add, struct sand_route *rt, safi_t safi)
 {
 	struct zapi_route api;
 	uint8_t i;
@@ -42,10 +43,22 @@ void sand_zebra_route(bool add, struct sand_route *rt)
 	zapi_route_init(&api);
 	api.vrf_id = VRF_DEFAULT;
 	api.type = ZEBRA_ROUTE_SAND;
-	api.safi = SAFI_UNICAST;
+	api.safi = safi;
 	api.prefix = rt->p;
 
-	if (add) {
+	if (add && rt->blackhole) {
+		/* multicast RPF with no reverse path: fail the RPF lookup
+		 * here instead of letting it fall back to the unicast route,
+		 * which points the wrong way */
+		SET_FLAG(api.message, ZAPI_MESSAGE_NEXTHOP);
+		SET_FLAG(api.message, ZAPI_MESSAGE_METRIC);
+		api.metric = rt->cost;
+		zapi_nexthop_init(&api.nexthops[0]);
+		api.nexthops[0].vrf_id = VRF_DEFAULT;
+		api.nexthops[0].type = NEXTHOP_TYPE_BLACKHOLE;
+		api.nexthops[0].bh_type = BLACKHOLE_NULL;
+		api.nexthop_num = 1;
+	} else if (add) {
 		SET_FLAG(api.message, ZAPI_MESSAGE_NEXTHOP);
 		SET_FLAG(api.message, ZAPI_MESSAGE_METRIC);
 		api.metric = rt->cost;
@@ -68,6 +81,23 @@ void sand_zebra_route(bool add, struct sand_route *rt)
 
 	zclient_route_send(add ? ZEBRA_ROUTE_ADD : ZEBRA_ROUTE_DELETE,
 			   sand_zclient, &api);
+}
+
+/* Hand a relayed PIM packet to pimd, as received on ifindex */
+void sand_zebra_pim_inject(ifindex_t ifindex, const uint8_t *pkt, size_t len)
+{
+	uint8_t buf[SAND_PIM_HDR_LEN + SAND_PIM_MAX_PKT];
+
+	if (!sand_zclient || sand_zclient->sock < 0 || len > SAND_PIM_MAX_PKT)
+		return;
+	buf[0] = SAND_PIM_MSG_VERSION;
+	buf[1] = 0;
+	sand_put16(buf + 2, len);
+	sand_put32(buf + 4, ifindex);
+	sand_put32(buf + 8, VRF_DEFAULT);
+	memcpy(buf + SAND_PIM_HDR_LEN, pkt, len);
+	zclient_send_opaque(sand_zclient, SAND_PIM_OPAQUE_TYPE, buf,
+			    SAND_PIM_HDR_LEN + len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -463,7 +493,9 @@ static void sand_zebra_connected(struct zclient *zclient)
 		struct sand_route *rt;
 
 		frr_each (sand_rt, &sand->routes, rt)
-			sand_zebra_route(true, rt);
+			sand_zebra_route(true, rt, SAFI_UNICAST);
+		frr_each (sand_rt, &sand->mroutes, rt)
+			sand_zebra_route(true, rt, SAFI_MULTICAST);
 	}
 }
 

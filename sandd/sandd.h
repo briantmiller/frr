@@ -39,6 +39,8 @@ DECLARE_MGROUP(SANDD);
 #define SAND_PKT_UPDATE	 2
 #define SAND_PKT_SUMMARY 3
 #define SAND_PKT_REQUEST 4
+#define SAND_PKT_RELAY	 5 /* PIM control packet relayed backwards */
+#define SAND_PKT_MAX	 5
 
 /* Record types */
 #define SAND_REC_ROUTER	 1
@@ -58,6 +60,7 @@ DECLARE_MGROUP(SANDD);
 #define SAND_HELLO_LEN	   12
 #define SAND_RTR_ENTRY_LEN 12
 #define SAND_REQ_HDR_LEN   16
+#define SAND_RELAY_HDR_LEN 4 /* target interface index, reserved */
 
 #define SAND_MAX_REC_LEN 1200
 #define SAND_MAX_PKT	 65535
@@ -177,6 +180,11 @@ struct sand_if {
 	struct sand_nbr *nbrs;
 	struct sand_fq *fq_head, *fq_tail;
 
+	/* multicast: capture of PIM packets pimd sends here */
+	int cap_sock;
+	struct event *t_cap;
+	uint64_t cap_pkts, relay_tx_pkts, relay_tx_ucast;
+
 	/* routers known (from their Router records) to hear this interface,
 	 * refreshed by every route computation */
 	uint32_t listeners[SAND_MAX_ECMP];
@@ -257,6 +265,12 @@ struct sand_spf_node {
 	bool live;
 	bool silent;
 	bool done;
+
+	/* reverse SPF: cost of the path from this router to us, and the
+	 * last hop of that path (our interface, the router we hear on it) */
+	uint32_t rcost; /* UINT32_MAX = no path to us */
+	struct sand_nh rpf;
+	bool rdone;
 };
 
 /* Installed route, for diffing */
@@ -275,6 +289,7 @@ struct sand_route {
 	uint32_t cost;
 	uint8_t n_nh;
 	struct sand_zebra_nh nh[SAND_MAX_ECMP];
+	bool blackhole; /* multicast RPF: reachable forward, not in reverse */
 	bool mark;
 };
 
@@ -328,7 +343,13 @@ struct sand {
 	struct sand_lsdb_head lsdb;
 	struct sand_xpfx_head xpfx;
 	struct sand_rt_head routes;
+	struct sand_rt_head mroutes; /* multicast RPF routes (MRIB) */
 	struct sand_neigh *neighs;
+
+	/* multicast */
+	bool mcast;
+	struct event *t_replay;
+	uint64_t relay_rx_pkts, relay_rx_drops, inject_pkts, replay_pkts;
 
 	struct event *t_orig;
 	struct event *t_ager;
@@ -351,7 +372,7 @@ struct sand {
 	/* stats */
 	uint64_t spf_runs;
 	uint64_t originations;
-	uint64_t tx_type_pkts[5], tx_type_bytes[5];
+	uint64_t tx_type_pkts[SAND_PKT_MAX + 1], tx_type_bytes[SAND_PKT_MAX + 1];
 };
 
 extern struct sand *sand;
@@ -365,7 +386,8 @@ extern unsigned long sand_debug;
 #define SAND_DEBUG_SPF	  0x04
 #define SAND_DEBUG_ZEBRA  0x08
 #define SAND_DEBUG_EVENTS 0x10
-#define SAND_DEBUG_ALL	  0x1f
+#define SAND_DEBUG_MCAST  0x20
+#define SAND_DEBUG_ALL	  0x3f
 
 #define SAND_DBG(flag, fmt, ...)                                               \
 	do {                                                                   \
@@ -455,11 +477,18 @@ extern struct sand_spf_node *sand_spf_lookup(uint32_t rid);
 extern void sand_routes_flush(void);
 extern int sand_rtr_hears(uint32_t listener, uint32_t sender,
 			  int16_t *sender_ifs, int max);
+extern bool sand_rtr_hears_if(uint32_t listener, uint32_t sender,
+			      uint16_t sender_if);
+extern bool sand_iface_lookup(uint32_t rid, uint16_t ifidx,
+			      struct in_addr *v4, struct in6_addr *v6,
+			      uint8_t *mac, uint8_t *maclen);
 
 /* sand_zebra.c - zebra and kernel neighbor table */
 extern void sand_zebra_init(void);
 extern void sand_zebra_stop(void);
-extern void sand_zebra_route(bool add, struct sand_route *rt);
+extern void sand_zebra_route(bool add, struct sand_route *rt, safi_t safi);
+extern void sand_zebra_pim_inject(ifindex_t ifindex, const uint8_t *pkt,
+				  size_t len);
 extern void sand_zebra_redistribute(afi_t afi, int type, bool on,
 				    bool metric_set, uint16_t metric,
 				    const char *rmap_name);
@@ -479,5 +508,13 @@ extern void sand_network_set(const struct prefix *p, bool on, uint16_t metric);
 
 /* sand_vty.c */
 extern void sand_vty_init(void);
+
+/* sand_mcast.c - multicast: PIM control-packet relay */
+extern void sand_mcast_vty_init(void);
+extern void sand_mcast_set(bool on);
+extern void sand_mcast_if_start(struct sand_if *sif);
+extern void sand_mcast_if_stop(struct sand_if *sif);
+extern void sand_mcast_relay_rx(const uint8_t *buf, size_t len);
+extern void sand_mcast_stop(void);
 
 #endif /* _SANDD_H */

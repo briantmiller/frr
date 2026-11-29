@@ -43,7 +43,7 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 | `sand hello-interval (1-6553)` | interface | Default 10 s |
 | `sand hold-time (3-6553)` | interface | Default 40 s |
 | `show sand [interface\|neighbor\|database [detail]\|topology\|route\|redistribute] [json]` | view | State |
-| `debug sand <packet\|flood\|spf\|zebra\|events\|all>` | enable/config | Debugging |
+| `debug sand <packet\|flood\|spf\|zebra\|events\|multicast\|all>` | enable/config | Debugging |
 
 ## Notes
 
@@ -65,12 +65,82 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 - Other daemons can `redistribute sand`.
 - No authentication yet. Run only where every transmitter is trusted.
 
+## Multicast
+
+`multicast` under `router sand` lets pimd run unmodified PIM over SAND
+interfaces, including links that only carry traffic one way:
+
+- **RPF.** A reverse SPF gives, for every router, the last hop of its
+  path to us. sandd installs it in zebra's multicast RIB for every IPv4
+  prefix it knows (`show ip route mrib`), and a blackhole for prefixes
+  with no reverse path, so pimd never falls back to the unicast route,
+  which points the wrong way. Configure pimd with
+  `rpf-lookup-mode lower-distance`: SAND-only prefixes then use the
+  multicast route, and at borders OSPF (110) beats SAND (112).
+- **Relay.** sandd captures the PIM packets pimd sends out of each SAND
+  interface and relays them, unicast over SAND's forward routes, to every
+  router heard there that does not hear us. The receiving sandd checks
+  the relay against its LSDB and hands the packet to pimd through zebra
+  (opaque message), as if it had arrived on that interface. pimd needs
+  `pimd/pim_sand.c` for this; zebra and lib need nothing.
+- **Unicast PIM** (Graft, BSMs to new neighbors) to a link neighbor leaves
+  through a permanent neighbor entry sandd installs for every router it
+  hears.
+- **Silent routers.** For a downstream router that goes silent, the
+  upstream sandd re-injects its last Hello and Join/Prune packets every
+  third of their holdtime until its silent hold runs out.
+
+```
+router sand
+ multicast
+exit
+!
+interface eth1
+ sand
+ ip pim
+exit
+!
+router pim
+ rpf-lookup-mode lower-distance
+exit
+```
+
+| Command | Where | Meaning |
+| --- | --- | --- |
+| `multicast` | router | RPF routes and PIM relay |
+| `show sand multicast rpf [json]` | view | Multicast RPF routes |
+| `show sand multicast relay [json]` | view | Relay counters, targets and silent replay |
+| `debug sand multicast` | enable/config | Relay and injection debugging |
+
+Notes:
+
+- IPv4 only. Interfaces need proper subnets: a relayed Join names the
+  upstream router's address on the link, and pimd accepts it only on that
+  interface.
+- Turn reverse-path filtering off on SAND interfaces (`rp_filter=0`);
+  multicast arrives on the reverse-SPF interface, not the unicast one.
+- Sparse mode is the supported mode. SSM and any-source with a static RP
+  are tested; BSR should work (BSMs flood downstream, unicast BSMs are
+  relayed) but has no test yet. Dense mode floods correctly, but pimd's dense prunes do not converge on
+  one-way links: a router that floods onto a one-way link toward the
+  source side never sees the duplicate, never loses the Assert in time,
+  and so never prunes upstream.
+- `silent` does not silence pimd; for emissions control, shut pimd's
+  interfaces too.
+- Relays are not authenticated yet, like the rest of SAND; each is checked
+  against the LSDB (the sender must hear us on that interface, from its
+  address there).
+- RPF for addresses inside a directly connected SAND subnet uses the
+  connected route (distance 0); put RPs, BSRs and sources on loopbacks or
+  LANs.
+
 ## Testing
 
 Topotests (run as root from `tests/topotests`):
 
 ```
-python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute
+python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute \
+    sand_mcast_unidir_ring sand_mcast_dense
 ```
 
 - `sand_unidir_ring`: a ring of three one-way links. Convergence, routes
@@ -82,8 +152,16 @@ python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute
   Redistribution in both directions, metrics, route-maps and prefix-lists,
   the prefix limit, and withdrawal.
 
+- `sand_mcast_unidir_ring`: PIM sparse mode over a one-way ring. RPF
+  routes, PIM neighbors over the relay, SSM and any-source trees built
+  against the links, unicast PIM relay, silent replay, and turning
+  multicast off.
+- `sand_mcast_dense`: dense mode over the same ring. Neighbors and
+  flooding; prune convergence is an expected failure (see Multicast).
+
 One-way links are made with iptables drop rules on the receiver's egress
-(`lib/sand.py`). The `show sand` commands all take `json`.
+(`lib/sand.py`); the multicast tests drop at the sender's ingress instead,
+so the deaf side's PIM packets still leave its interface. The `show sand` commands all take `json`.
 
 A standalone script with the same checks plus a 20-node scale test,
 for machines without the topotest framework:

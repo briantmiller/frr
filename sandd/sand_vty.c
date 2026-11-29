@@ -33,7 +33,8 @@ static int sand_debug_write(struct vty *vty)
 		      { SAND_DEBUG_FLOOD, "flood" },
 		      { SAND_DEBUG_SPF, "spf" },
 		      { SAND_DEBUG_ZEBRA, "zebra" },
-		      { SAND_DEBUG_EVENTS, "events" } };
+		      { SAND_DEBUG_EVENTS, "events" },
+		      { SAND_DEBUG_MCAST, "multicast" } };
 	unsigned int i;
 	int n = 0;
 
@@ -93,6 +94,8 @@ static int sand_config_write(struct vty *vty)
 		}
 	if (sand->redist_limit != SAND_DEFAULT_REDIST_LIMIT)
 		vty_out(vty, " redistribute-limit %u\n", sand->redist_limit);
+	if (sand->mcast)
+		vty_out(vty, " multicast\n");
 	if (sand->silent)
 		vty_out(vty, " silent hold %u\n", sand->silent_hold);
 	vty_out(vty, "exit\n!\n");
@@ -991,7 +994,7 @@ DEFUN (show_sand_redistribute,
 
 DEFUN (debug_sand,
        debug_sand_cmd,
-       "[no] debug sand <packet|flood|spf|zebra|events|all>",
+       "[no] debug sand <packet|flood|spf|zebra|events|multicast|all>",
        NO_STR
        DEBUG_STR
        "SAND\n"
@@ -1000,6 +1003,7 @@ DEFUN (debug_sand,
        "Route computation\n"
        "Route and neighbor installation\n"
        "Events\n"
+       "Multicast relay and RPF\n"
        "Everything\n")
 {
 	bool no = strmatch(argv[0]->text, "no");
@@ -1016,6 +1020,8 @@ DEFUN (debug_sand,
 		f = SAND_DEBUG_ZEBRA;
 	else if (strmatch(w, "events"))
 		f = SAND_DEBUG_EVENTS;
+	else if (strmatch(w, "multicast"))
+		f = SAND_DEBUG_MCAST;
 	else
 		f = SAND_DEBUG_ALL;
 	if (no)
@@ -1075,6 +1081,8 @@ void sand_vty_init(void)
 	install_element(ENABLE_NODE, &show_debugging_sand_cmd);
 	install_element(ENABLE_NODE, &debug_sand_cmd);
 	install_element(CONFIG_NODE, &debug_sand_cmd);
+
+	sand_mcast_vty_init();
 
 	vrf_cmd_init(NULL);
 }

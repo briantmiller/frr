@@ -10,6 +10,11 @@ SAND test helpers.
 One-way links are made by dropping everything a router transmits on an
 interface (OUTPUT for its own packets, FORWARD for routed traffic).  The
 other direction is untouched, so the link works only toward that router.
+
+Multicast tests use block_rx() instead: the far end drops what arrives,
+so the deaf side's packets still go out on the wire, as on a real one-way
+link.  sandd's PIM relay captures pimd's packets as they leave; an OUTPUT
+drop would stop them before they ever reach the interface.
 """
 
 import json
@@ -52,6 +57,32 @@ def unblock_tx(router, ifname):
     for t in _tables():
         router.cmd("{} -D OUTPUT -o {} -j DROP".format(t, ifname), warn=False)
         router.cmd("{} -D FORWARD -o {} -j DROP".format(t, ifname), warn=False)
+
+
+def block_rx(router, ifname):
+    """
+    Drop everything `router` receives on `ifname` (raw PREROUTING, before
+    any other processing).  The link then works only away from `router`.
+    """
+    for t in _tables():
+        router.cmd("{} -t raw -A PREROUTING -i {} -j DROP".format(t, ifname))
+
+
+def unblock_rx(router, ifname):
+    "Remove one block_rx() rule for `ifname`."
+    for t in _tables():
+        router.cmd(
+            "{} -t raw -D PREROUTING -i {} -j DROP".format(t, ifname), warn=False
+        )
+
+
+def mroute_packets(router, source, group):
+    "Packets forwarded so far for (source, group), or 0 if no such entry."
+    out = router.vtysh_cmd("show ip mroute count json")
+    try:
+        return json.loads(out)[group][source]["packets"]
+    except (ValueError, KeyError, TypeError):
+        return 0
 
 
 def ping_ok(router, src, dst, ipv6=False):

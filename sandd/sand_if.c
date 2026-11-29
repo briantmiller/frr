@@ -50,6 +50,7 @@ static int sand_if_new_hook(struct interface *ifp)
 	sif->cost = SAND_DEFAULT_COST;
 	sif->hello_interval = SAND_DEFAULT_HELLO;
 	sif->hold_time = SAND_DEFAULT_HOLD;
+	sif->cap_sock = -1;
 	ifp->info = sif;
 	return 0;
 }
@@ -362,6 +363,7 @@ static void sand_if_start(struct sand_if *sif)
 			     frr_weak_random() % 500, &sif->t_hello);
 	event_add_timer_msec(master, sand_if_summary_timer, sif,
 			     2000 + frr_weak_random() % 1000, &sif->t_summary);
+	sand_mcast_if_start(sif);
 }
 
 void sand_if_stop(struct sand_if *sif)
@@ -372,6 +374,7 @@ void sand_if_stop(struct sand_if *sif)
 		return;
 	zlog_info("SAND: interface %s down", sif->ifp->name);
 	sif->running = false;
+	sand_mcast_if_stop(sif);
 	sand_if_group(sif, false);
 	event_cancel(&sif->t_hello);
 	event_cancel(&sif->t_flood);

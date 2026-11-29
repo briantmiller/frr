@@ -10,6 +10,7 @@ endif
 sandd_sandd_SOURCES = \
 	sandd/sand_if.c \
 	sandd/sand_lsdb.c \
+	sandd/sand_mcast.c \
 	sandd/sand_main.c \
 	sandd/sand_pkt.c \
 	sandd/sand_routemap.c \
@@ -20,6 +21,7 @@ sandd_sandd_SOURCES = \
 	# end
 
 noinst_HEADERS += \
+	sandd/sand_pim.h \
 	sandd/sandd.h \
 	# end
 

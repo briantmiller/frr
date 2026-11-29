@@ -66,6 +66,7 @@ void sand_init(void)
 	sand_lsdb_init_all();
 	sand_xpfx_init(&sand->xpfx);
 	sand_rt_init(&sand->routes);
+	sand_rt_init(&sand->mroutes);
 }
 
 int sand_start(void)
@@ -105,6 +106,7 @@ void sand_stop(bool purge)
 		sand_purge_own();
 
 	sand_routes_flush();
+	sand_mcast_stop();
 	for (i = 0; i < SAND_MAX_IFACES; i++) {
 		struct sand_if *sif = sand_if_by_idx(i);
 
@@ -127,6 +129,7 @@ void sand_terminate(void)
 	sand_xpfx_flush();
 	sand_xpfx_fini(&sand->xpfx);
 	sand_rt_fini(&sand->routes);
+	sand_rt_fini(&sand->mroutes);
 	sand_lsdb_fini(&sand->lsdb);
 	XFREE(MTYPE_SAND_TOP, sand);
 }

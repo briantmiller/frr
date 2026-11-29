@@ -66,8 +66,20 @@ int sand_rtr_hears(uint32_t listener, uint32_t sender, int16_t *sender_ifs,
 	return n;
 }
 
+/* Does listener report hearing sender's interface sender_if? */
+bool sand_rtr_hears_if(uint32_t listener, uint32_t sender, uint16_t sender_if)
+{
+	int16_t ifs[SAND_MAX_IFACES];
+	int i, n = sand_rtr_hears(listener, sender, ifs, array_size(ifs));
+
+	for (i = 0; i < n; i++)
+		if ((uint16_t)ifs[i] == sender_if)
+			return true;
+	return false;
+}
+
 /* Find (rid, ifidx) in rid's Interface records */
-static bool sand_iface_lookup(uint32_t rid, uint16_t ifidx,
+bool sand_iface_lookup(uint32_t rid, uint16_t ifidx,
 			      struct in_addr *v4, struct in6_addr *v6,
 			      uint8_t *mac, uint8_t *maclen)
 {
@@ -157,6 +169,90 @@ static void nh_merge(struct sand_spf_node *dst, const struct sand_nh *nh,
 	}
 }
 
+/* Tie-break between equal-cost reverse paths: higher upstream router-id,
+ * then lower local interface index, then lower upstream interface index.
+ * Only for stability between runs; correctness needs no agreement. */
+static bool sand_rpf_better(const struct sand_nh *a, const struct sand_nh *b)
+{
+	if (a->nbr != b->nbr)
+		return a->nbr > b->nbr;
+	if (a->local_if != b->local_if)
+		return a->local_if < b->local_if;
+	return a->nbr_if < b->nbr_if;
+}
+
+/*
+ * Reverse SPF (multicast RPF): Dijkstra rooted at us over the reversed
+ * graph.  For every router X it gives the cost of the path X -> us and
+ * the last edge of that path into us: the interface we hear it on and
+ * the upstream router heard there.  That is the RPF interface and RPF
+ * neighbor for sources behind X.
+ */
+static void sand_rspf(struct sand_spf_node *nodes, size_t nr,
+		      const struct sand_edge *edges, size_t ne, long self)
+{
+	size_t *tstart, *idx, *fill, i;
+
+	/* edges grouped by receiving node */
+	tstart = XCALLOC(MTYPE_SAND_SPF, (nr + 1) * sizeof(*tstart));
+	idx = XCALLOC(MTYPE_SAND_SPF, (ne ? ne : 1) * sizeof(*idx));
+	fill = XCALLOC(MTYPE_SAND_SPF, (nr ? nr : 1) * sizeof(*fill));
+	for (i = 0; i < ne; i++)
+		tstart[edges[i].to + 1]++;
+	for (i = 0; i < nr; i++)
+		tstart[i + 1] += tstart[i];
+	for (i = 0; i < ne; i++) {
+		size_t t = edges[i].to;
+
+		idx[tstart[t] + fill[t]++] = i;
+	}
+	XFREE(MTYPE_SAND_SPF, fill);
+
+	nodes[self].rcost = 0;
+	for (;;) {
+		long u = -1;
+		size_t k;
+
+		for (i = 0; i < nr; i++)
+			if (!nodes[i].rdone && nodes[i].live &&
+			    nodes[i].rcost != UINT32_MAX &&
+			    (u < 0 || nodes[i].rcost < nodes[u].rcost))
+				u = i;
+		if (u < 0)
+			break;
+		nodes[u].rdone = true;
+
+		for (k = tstart[u]; k < tstart[u + 1]; k++) {
+			const struct sand_edge *ed = &edges[idx[k]];
+			struct sand_spf_node *v = &nodes[ed->from];
+			uint32_t c = nodes[u].rcost + ed->metric;
+			struct sand_nh cand;
+
+			if (!v->live || v->rdone)
+				continue;
+			if (u == self) {
+				struct sand_if *sif = sand_if_by_idx(ed->to_if);
+
+				if (!sif || !sif->running)
+					continue;
+				cand.local_if = ed->to_if;
+				cand.nbr = v->rid;
+				cand.nbr_if = ed->from_if;
+			} else
+				cand = nodes[u].rpf;
+
+			if (c < v->rcost ||
+			    (c == v->rcost && sand_rpf_better(&cand, &v->rpf))) {
+				v->rcost = c;
+				v->rpf = cand;
+			}
+		}
+	}
+
+	XFREE(MTYPE_SAND_SPF, idx);
+	XFREE(MTYPE_SAND_SPF, tstart);
+}
+
 static void sand_spf_compute(void)
 {
 	struct sand_rec *r;
@@ -208,6 +304,7 @@ static void sand_spf_compute(void)
 	for (i = 0; i < nr; i++) {
 		nodes[i].rid = rids[i];
 		nodes[i].cost = UINT32_MAX;
+		nodes[i].rcost = UINT32_MAX;
 	}
 	XFREE(MTYPE_SAND_SPF, rids);
 	self = node_index(nodes, nr, sand->rid);
@@ -343,6 +440,10 @@ static void sand_spf_compute(void)
 			sif->n_listeners = 0xff;
 	}
 
+	/* 5. Reverse SPF for multicast RPF */
+	if (sand->mcast)
+		sand_rspf(nodes, nr, edges, ne, self);
+
 	XFREE(MTYPE_SAND_SPF, estart);
 	XFREE(MTYPE_SAND_SPF, edges);
 	XFREE(MTYPE_SAND_SPF, sand->spf);
@@ -425,12 +526,41 @@ static void sand_route_offer(struct sand_rt_head *tbl, const struct prefix *p,
 	}
 }
 
+/* Multicast RPF route: one next hop, the reverse path's last hop.
+ * IPv4 only for now.  The lowest cost wins; on a tie the first offer
+ * (lowest originator router-id) stays, so the choice is stable. */
+static void sand_mroute_offer(struct sand_rt_head *tbl, const struct prefix *p,
+			      uint32_t cost, const struct sand_spf_node *d)
+{
+	struct sand_route ref, *rt;
+	struct sand_zebra_nh znh;
+
+	if (p->family != AF_INET)
+		return;
+	if (!sand_nh_resolve(&d->rpf, AF_INET, &znh))
+		return;
+	ref.p = *p;
+	apply_mask(&ref.p);
+	rt = sand_rt_find(tbl, &ref);
+	if (rt && cost >= rt->cost)
+		return;
+	if (!rt) {
+		rt = XCALLOC(MTYPE_SAND_ROUTE, sizeof(*rt));
+		rt->p = ref.p;
+		sand_rt_add(tbl, rt);
+	}
+	rt->cost = cost;
+	rt->n_nh = 1;
+	rt->nh[0] = znh;
+}
+
 static bool sand_route_same(const struct sand_route *a,
 			    const struct sand_route *b)
 {
 	uint8_t i;
 
-	if (a->n_nh != b->n_nh || a->cost != b->cost)
+	if (a->n_nh != b->n_nh || a->cost != b->cost ||
+	    a->blackhole != b->blackhole)
 		return false;
 	for (i = 0; i < a->n_nh; i++)
 		if (a->nh[i].ifindex != b->nh[i].ifindex ||
@@ -438,6 +568,40 @@ static bool sand_route_same(const struct sand_route *a,
 			   sizeof(a->nh[i].gate)))
 			return false;
 	return true;
+}
+
+/* Want a permanent neighbor entry: add or update it, and mark it kept */
+static void sand_neigh_want(const struct sand_zebra_nh *z, int fam)
+{
+	struct sand_neigh *n;
+
+	/* point-to-point devices have no link-layer address
+	 * and need no neighbor entry */
+	if (!z->mac_len)
+		return;
+
+	for (n = sand->neighs; n; n = n->next)
+		if (n->ifindex == z->ifindex && n->family == fam &&
+		    !memcmp(&n->addr, &z->gate, sizeof(z->gate)))
+			break;
+	if (n && (n->mac_len != z->mac_len ||
+		  memcmp(n->mac, z->mac, z->mac_len))) {
+		memcpy(n->mac, z->mac, z->mac_len);
+		n->mac_len = z->mac_len;
+		sand_neigh_set(true, n);
+	}
+	if (!n) {
+		n = XCALLOC(MTYPE_SAND_NEIGH, sizeof(*n));
+		n->ifindex = z->ifindex;
+		n->family = fam;
+		n->addr = z->gate;
+		memcpy(n->mac, z->mac, z->mac_len);
+		n->mac_len = z->mac_len;
+		n->next = sand->neighs;
+		sand->neighs = n;
+		sand_neigh_set(true, n);
+	}
+	n->mark = true;
 }
 
 static void sand_neighs_sync(struct sand_rt_head *tbl)
@@ -449,39 +613,43 @@ static void sand_neighs_sync(struct sand_rt_head *tbl)
 	for (n = sand->neighs; n; n = n->next)
 		n->mark = false;
 
-	frr_each (sand_rt, tbl, rt) {
-		for (i = 0; i < rt->n_nh; i++) {
-			struct sand_zebra_nh *z = &rt->nh[i];
-			int fam = rt->p.family;
+	frr_each (sand_rt, tbl, rt)
+		for (i = 0; i < rt->n_nh; i++)
+			sand_neigh_want(&rt->nh[i], rt->p.family);
 
-			/* point-to-point devices have no link-layer address
-			 * and need no neighbor entry */
-			if (!z->mac_len)
+	/*
+	 * Multicast: an entry for every router heard on a SAND interface.
+	 * pimd sends unicast PIM (Graft, BSMs to new neighbors) to a link
+	 * neighbor straight out the interface; over a link that only
+	 * carries traffic toward us, ARP never resolves and the packet
+	 * would never leave, so the relay could never capture it.
+	 */
+	if (sand->mcast) {
+		int k;
+
+		for (k = 0; k < SAND_MAX_IFACES; k++) {
+			struct sand_if *sif = sand_if_by_idx(k);
+			struct sand_nbr *nb;
+
+			if (!sif || !sif->running)
 				continue;
+			for (nb = sif->nbrs; nb; nb = nb->next) {
+				struct sand_zebra_nh z = {};
+				struct in6_addr v6;
+				uint8_t mac[32], ml = 0;
 
-			for (n = sand->neighs; n; n = n->next)
-				if (n->ifindex == z->ifindex &&
-				    n->family == fam &&
-				    !memcmp(&n->addr, &z->gate, sizeof(z->gate)))
-					break;
-			if (n && (n->mac_len != z->mac_len ||
-				  memcmp(n->mac, z->mac, z->mac_len))) {
-				memcpy(n->mac, z->mac, z->mac_len);
-				n->mac_len = z->mac_len;
-				sand_neigh_set(true, n);
+				if (!sand_iface_lookup(nb->rid, nb->ifidx,
+						       &z.gate.ipv4, &v6, mac,
+						       &ml) ||
+				    !z.gate.ipv4.s_addr)
+					continue;
+				if (ml > sizeof(z.mac))
+					ml = sizeof(z.mac);
+				memcpy(z.mac, mac, ml);
+				z.mac_len = ml;
+				z.ifindex = sif->ifp->ifindex;
+				sand_neigh_want(&z, AF_INET);
 			}
-			if (!n) {
-				n = XCALLOC(MTYPE_SAND_NEIGH, sizeof(*n));
-				n->ifindex = z->ifindex;
-				n->family = fam;
-				n->addr = z->gate;
-				memcpy(n->mac, z->mac, z->mac_len);
-				n->mac_len = z->mac_len;
-				n->next = sand->neighs;
-				sand->neighs = n;
-				sand_neigh_set(true, n);
-			}
-			n->mark = true;
 		}
 	}
 
@@ -496,20 +664,61 @@ static void sand_neighs_sync(struct sand_rt_head *tbl)
 	}
 }
 
+/* Install what changed between the installed table and a new one, and
+ * make the new one the installed one */
+static void sand_rt_sync(struct sand_rt_head *inst, struct sand_rt_head *tbl,
+			 safi_t safi)
+{
+	struct sand_route *rt, *old;
+
+	frr_each (sand_rt, inst, old)
+		old->mark = false;
+	frr_each (sand_rt, tbl, rt) {
+		old = sand_rt_find(inst, rt);
+		if (old) {
+			old->mark = true;
+			if (sand_route_same(old, rt))
+				continue;
+		}
+		SAND_DBG(SAND_DEBUG_ZEBRA, "install %s%pFX cost %u (%u nexthops)",
+			 safi == SAFI_MULTICAST ? "multicast " : "", &rt->p,
+			 rt->cost, rt->n_nh);
+		sand_zebra_route(true, rt, safi);
+	}
+	frr_each (sand_rt, inst, old) {
+		if (!old->mark) {
+			SAND_DBG(SAND_DEBUG_ZEBRA, "withdraw %s%pFX",
+				 safi == SAFI_MULTICAST ? "multicast " : "",
+				 &old->p);
+			sand_zebra_route(false, old, safi);
+		}
+	}
+
+	while ((old = sand_rt_pop(inst)))
+		XFREE(MTYPE_SAND_ROUTE, old);
+	while ((rt = sand_rt_pop(tbl)))
+		sand_rt_add(inst, rt);
+}
+
 static void sand_routes_compute(void)
 {
-	struct sand_rt_head tbl;
-	struct sand_route *rt, *old;
+	struct sand_rt_head tbl, mtbl;
+	struct sand_route *rt;
 	size_t i;
 
 	sand_rt_init(&tbl);
+	sand_rt_init(&mtbl);
 
 	for (i = 0; i < sand->spf_n; i++) {
 		struct sand_spf_node *d = &sand->spf[i];
 		uint32_t rid = d->rid;
+		bool fwd, rev;
 
-		if (rid == sand->rid || !d->live || d->cost == UINT32_MAX ||
-		    !d->n_nh)
+		if (rid == sand->rid || !d->live)
+			continue;
+		fwd = d->cost != UINT32_MAX && d->n_nh;
+		rev = sand->mcast && d->rcost != UINT32_MAX;
+		if (!fwd && !rev)
 			continue;
 
 		/* Prefix records */
@@ -531,9 +740,14 @@ static void sand_routes_compute(void)
 									: AF_INET6;
 					pfx.prefixlen = p[3];
 					memcpy(&pfx.u.prefix, p + 4, nb);
-					sand_route_offer(&tbl, &pfx,
-							 d->cost + sand_get16(p),
-							 d);
+					if (fwd)
+						sand_route_offer(&tbl, &pfx,
+								 d->cost + sand_get16(p),
+								 d);
+					if (rev)
+						sand_mroute_offer(&mtbl, &pfx,
+								  d->rcost + sand_get16(p),
+								  d);
 					p += 4 + nb;
 				}
 			}
@@ -556,42 +770,40 @@ static void sand_routes_compute(void)
 				pfx.family = AF_INET;
 				pfx.prefixlen = 32;
 				memcpy(&pfx.u.prefix4, p + 4 + hl, 4);
-				if (pfx.u.prefix4.s_addr)
+				if (pfx.u.prefix4.s_addr && fwd)
 					sand_route_offer(&tbl, &pfx, d->cost, d);
+				if (pfx.u.prefix4.s_addr && rev)
+					sand_mroute_offer(&mtbl, &pfx, d->rcost, d);
 				p += 24 + hl;
 			}
 		}
 	}
 
+	/*
+	 * Multicast: a prefix reachable forward but with no reverse path
+	 * gets a blackhole RPF route, so pimd's lookup fails here instead
+	 * of falling back to the unicast route, which points the wrong way.
+	 */
+	if (sand->mcast)
+		frr_each (sand_rt, &tbl, rt) {
+			struct sand_route *b;
+
+			if (rt->p.family != AF_INET || sand_rt_find(&mtbl, rt))
+				continue;
+			b = XCALLOC(MTYPE_SAND_ROUTE, sizeof(*b));
+			b->p = rt->p;
+			b->cost = rt->cost;
+			b->blackhole = true;
+			sand_rt_add(&mtbl, b);
+		}
+
 	/* Neighbor entries first, so routes resolve as soon as installed */
 	sand_neighs_sync(&tbl);
 
-	/* Diff against what is installed */
-	frr_each (sand_rt, &sand->routes, old)
-		old->mark = false;
-	frr_each (sand_rt, &tbl, rt) {
-		old = sand_rt_find(&sand->routes, rt);
-		if (old) {
-			old->mark = true;
-			if (sand_route_same(old, rt))
-				continue;
-		}
-		SAND_DBG(SAND_DEBUG_ZEBRA, "install %pFX cost %u (%u nexthops)",
-			 &rt->p, rt->cost, rt->n_nh);
-		sand_zebra_route(true, rt);
-	}
-	frr_each (sand_rt, &sand->routes, old) {
-		if (!old->mark) {
-			SAND_DBG(SAND_DEBUG_ZEBRA, "withdraw %pFX", &old->p);
-			sand_zebra_route(false, old);
-		}
-	}
-
-	while ((old = sand_rt_pop(&sand->routes)))
-		XFREE(MTYPE_SAND_ROUTE, old);
-	while ((rt = sand_rt_pop(&tbl)))
-		sand_rt_add(&sand->routes, rt);
+	sand_rt_sync(&sand->routes, &tbl, SAFI_UNICAST);
+	sand_rt_sync(&sand->mroutes, &mtbl, SAFI_MULTICAST);
 	sand_rt_fini(&tbl);
+	sand_rt_fini(&mtbl);
 }
 
 void sand_spf_run(void)
@@ -639,7 +851,11 @@ void sand_routes_flush(void)
 	struct sand_neigh *n;
 
 	while ((rt = sand_rt_pop(&sand->routes))) {
-		sand_zebra_route(false, rt);
+		sand_zebra_route(false, rt, SAFI_UNICAST);
+		XFREE(MTYPE_SAND_ROUTE, rt);
+	}
+	while ((rt = sand_rt_pop(&sand->mroutes))) {
+		sand_zebra_route(false, rt, SAFI_MULTICAST);
 		XFREE(MTYPE_SAND_ROUTE, rt);
 	}
 	while ((n = sand->neighs)) {
