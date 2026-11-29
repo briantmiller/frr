@@ -1691,6 +1691,12 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 			res = ZEBRA_DPLANE_REQUEST_SUCCESS;
 			break;
 
+		/* Stateful NAT uses Linux tc/conntrack - not supported here */
+		case DPLANE_OP_NAT_TC_INSTALL:
+		case DPLANE_OP_NAT_TC_DELETE:
+			res = ZEBRA_DPLANE_REQUEST_FAILURE;
+			break;
+
 		case DPLANE_OP_INTF_NETCONFIG:
 			res = kernel_intf_netconf_update(ctx);
 			break;
@@ -1713,6 +1719,13 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 		case DPLANE_OP_STARTUP_STAGE:
 		case DPLANE_OP_SRV6_ENCAP_SRCADDR_SET:
 		case DPLANE_OP_VLAN_INSTALL:
+		/* Link creation from configuration is netlink (Linux) only */
+		case DPLANE_OP_LINK_CREATE:
+		case DPLANE_OP_LINK_DELETE:
+		case DPLANE_OP_LINK_MASTER_SET:
+		case DPLANE_OP_LINK_BRPORT_SET:
+		case DPLANE_OP_LINK_OPTS_SET:
+		case DPLANE_OP_LINK_MTU_SET:
 		case DPLANE_OP_FDB_READ:
 		case DPLANE_OP_NEIGH_READ:
 		case DPLANE_OP_TC_QDISC_READ:

@@ -40,6 +40,7 @@
 #include "ospfd/ospf_vty.h"
 #include "ospfd/ospf_dump.h"
 #include "ospfd/ospf_bfd.h"
+#include "ospfd/ospf_pktpair.h"
 #include "ospfd/ospf_ldp_sync.h"
 #include "ospfd/ospf_network.h"
 #include "ospfd/ospf_memory.h"
@@ -171,6 +172,7 @@ static void ospf_show_vrf_name(struct ospf *ospf, struct vty *vty,
 	}
 }
 
+#include "ospfd/ospf_mtr.h"
 #include "ospfd/ospf_vty_clippy.c"
 
 DEFUN_NOSH (router_ospf,
@@ -3304,6 +3306,50 @@ static void show_ip_ospf_area(struct vty *vty, struct ospf_area *area,
 		vty_out(vty, "\n");
 }
 
+static void show_ospf_distance_neighbor(struct vty *vty, struct ospf *ospf, json_object *json_vrf)
+{
+	struct route_node *rn;
+	struct ospf_distance *odistance;
+	json_object *json_arr = NULL;
+	bool header = false;
+
+	for (rn = route_top(ospf->distance_table); rn; rn = route_next(rn)) {
+		struct in_addr mask, wildcard;
+
+		odistance = rn->info;
+		if (!odistance)
+			continue;
+
+		masklen2ip(rn->p.prefixlen, &mask);
+		wildcard.s_addr = ~mask.s_addr;
+
+		if (json_vrf) {
+			json_object *json_entry = json_object_new_object();
+
+			if (!json_arr)
+				json_arr = json_object_new_array();
+			json_object_int_add(json_entry, "distance", odistance->distance);
+			json_object_string_addf(json_entry, "routerId", "%pI4", &rn->p.u.prefix4);
+			json_object_string_addf(json_entry, "wildcardMask", "%pI4", &wildcard);
+			if (odistance->access_list)
+				json_object_string_add(json_entry, "accessList",
+						       odistance->access_list);
+			json_object_array_add(json_arr, json_entry);
+		} else {
+			if (!header) {
+				vty_out(vty, " Per-neighbor administrative distance:\n");
+				header = true;
+			}
+			vty_out(vty, "   %pI4 %pI4 distance %u%s%s\n", &rn->p.u.prefix4, &wildcard,
+				odistance->distance, odistance->access_list ? " access-list " : "",
+				odistance->access_list ? odistance->access_list : "");
+		}
+	}
+
+	if (json_arr)
+		json_object_object_add(json_vrf, "distanceNeighbor", json_arr);
+}
+
 static int show_ip_ospf_common(struct vty *vty, struct ospf *ospf,
 			       json_object *json, uint8_t use_vrf)
 {
@@ -3501,6 +3547,7 @@ static int show_ip_ospf_common(struct vty *vty, struct ospf *ospf,
 				    ospf->distance_all
 					    ? ospf->distance_all
 					    : ZEBRA_OSPF_DISTANCE_DEFAULT);
+		show_ospf_distance_neighbor(vty, ospf, json_vrf);
 
 		json_object_boolean_add(json_vrf, "forwardingAddressSelf",
 					ospf->forwarding_address_self);
@@ -3534,6 +3581,7 @@ static int show_ip_ospf_common(struct vty *vty, struct ospf *ospf,
 		vty_out(vty, " Administrative distance %u\n",
 			ospf->distance_all ? ospf->distance_all
 					   : ZEBRA_OSPF_DISTANCE_DEFAULT);
+		show_ospf_distance_neighbor(vty, ospf, NULL);
 	}
 
 	if (ospf->fr_configured) {
@@ -4369,6 +4417,7 @@ static void show_ip_ospf_interface_sub(struct vty *vty, struct ospf *ospf,
 					       ospf_network_type_str[oi->type]);
 			json_object_int_add(json_interface_sub, "cost",
 					    oi->output_cost);
+			ospf_mtr_show_if(vty, oi->ifp, json_interface_sub);
 			json_object_int_add(json_interface_sub,
 					    "transmitDelaySecs",
 					    OSPF_IF_PARAM(oi, transmit_delay));
@@ -4393,6 +4442,7 @@ static void show_ip_ospf_interface_sub(struct vty *vty, struct ospf *ospf,
 				&ospf->router_id,
 				ospf_network_type_str[oi->type],
 				oi->output_cost);
+			ospf_mtr_show_if(vty, oi->ifp, NULL);
 
 			vty_out(vty,
 				"  Transmit Delay is %d sec, State %s, Priority %d\n",
@@ -4623,6 +4673,8 @@ static void show_ip_ospf_interface_sub(struct vty *vty, struct ospf *ospf,
 		}
 
 		ospf_interface_bfd_show(vty, ifp, json_interface_sub);
+
+		ospf_pp_show_if(vty, oi, use_json ? json_interface_sub : NULL);
 
 		if (use_json)
 			json_object_boolean_add(json_interface_sub,
@@ -6021,6 +6073,9 @@ static void show_ip_ospf_neighbor_detail_sub(struct vty *vty,
 			(unsigned long long)nbr->dead_timer_resets);
 	}
 
+	/* Packet-pair RTT, jitter and estimated speed. */
+	ospf_pp_show_nbr(vty, nbr, use_json ? json_neigh : NULL);
+
 	/* Show Database Summary list. */
 	if (use_json)
 		json_object_int_add(json_neigh, "databaseSummaryListCounter",
@@ -7147,22 +7202,38 @@ static void show_ip_ospf_database_router_links(struct vty *vty,
 					       struct router_lsa *rl,
 					       json_object *json)
 {
-	int len, type;
+	int type;
 	unsigned short i;
 	json_object *json_links = NULL;
 	json_object *json_link = NULL;
-	int metric = 0;
 	char buf[PREFIX_STRLEN];
+	uint8_t *p, *lim;
+	struct router_link *rlnk;
 
 	if (json)
 		json_links = json_object_new_object();
 
-	len = ntohs(rl->header.length) - 4;
-	for (i = 0; i < ntohs(rl->links) && len > 0; len -= 12, i++) {
-		type = rl->link[i].type;
+	/*
+	 * Links are of variable length: each carries `tos` additional
+	 * MT-ID/TOS metrics (RFC 4915 A.4.2), so walk them by length.
+	 */
+	p = (uint8_t *)&rl->link[0];
+	lim = (uint8_t *)rl + ntohs(rl->header.length);
+	for (i = 0; i < ntohs(rl->links) &&
+		    p + OSPF_ROUTER_LSA_LINK_SIZE <= lim;
+	     i++, p = OSPF_ROUTER_LINK_NEXT(rlnk)) {
+		uint8_t *mt;
+		int t;
+
+		rlnk = (struct router_link *)p;
+		type = rlnk->type;
+		if ((size_t)type >= array_size(link_type_desc))
+			type = 0;
+		mt = p + OSPF_ROUTER_LSA_LINK_SIZE;
 
 		if (json) {
 			char link[16];
+			json_object *json_mt = NULL;
 
 			snprintf(link, sizeof(link), "link%u", i);
 			json_link = json_object_new_object();
@@ -7171,34 +7242,82 @@ static void show_ip_ospf_database_router_links(struct vty *vty,
 			json_object_string_add(json_link,
 					       link_id_desc_json[type],
 					       inet_ntop(AF_INET,
-							 &rl->link[i].link_id,
+							 &rlnk->link_id,
 							 buf, sizeof(buf)));
 			json_object_string_add(
 				json_link, link_data_desc_json[type],
-				inet_ntop(AF_INET, &rl->link[i].link_data,
+				inet_ntop(AF_INET, &rlnk->link_data,
 					  buf, sizeof(buf)));
 			json_object_int_add(json_link, "numOfTosMetrics",
-					    metric);
+					    rlnk->tos);
 			json_object_int_add(json_link, "tos0Metric",
-					    ntohs(rl->link[i].metric));
+					    ntohs(rlnk->metric));
+			for (t = 0; t < rlnk->tos &&
+				    mt + OSPF_ROUTER_LSA_TOS_SIZE <= lim;
+			     t++, mt += OSPF_ROUTER_LSA_TOS_SIZE) {
+				char key[8];
+
+				if (!json_mt)
+					json_mt = json_object_new_object();
+				snprintf(key, sizeof(key), "%u", mt[0]);
+				json_object_int_add(json_mt, key,
+						    (mt[2] << 8) | mt[3]);
+			}
+			if (json_mt)
+				json_object_object_add(json_link, "mtIdMetrics",
+						       json_mt);
 			json_object_object_add(json_links, link, json_link);
 		} else {
 			vty_out(vty, "    Link connected to: %s\n",
 				link_type_desc[type]);
 			vty_out(vty, "     (Link ID) %s: %pI4\n",
-				link_id_desc[type],
-				&rl->link[i].link_id);
+				link_id_desc[type], &rlnk->link_id);
 			vty_out(vty, "     (Link Data) %s: %pI4\n",
-				link_data_desc[type],
-				&rl->link[i].link_data);
-			vty_out(vty, "      Number of TOS metrics: 0\n");
+				link_data_desc[type], &rlnk->link_data);
+			vty_out(vty, "      Number of TOS metrics: %u\n",
+				rlnk->tos);
 			vty_out(vty, "       TOS 0 Metric: %d\n",
-				ntohs(rl->link[i].metric));
+				ntohs(rlnk->metric));
+			for (t = 0; t < rlnk->tos &&
+				    mt + OSPF_ROUTER_LSA_TOS_SIZE <= lim;
+			     t++, mt += OSPF_ROUTER_LSA_TOS_SIZE)
+				vty_out(vty, "       MTID %u Metric: %d%s\n",
+					mt[0], (mt[2] << 8) | mt[3],
+					mt[0] > 127 ? " (invalid MT-ID, ignored)"
+						    : "");
 			vty_out(vty, "\n");
 		}
 	}
 	if (json)
 		json_object_object_add(json, "routerLinks", json_links);
+}
+
+/* Show the MT-ID metrics of a Summary-LSA (RFC 4915 A.4.4). */
+static void show_summary_lsa_mt_metrics(struct vty *vty,
+					struct summary_lsa *sl,
+					json_object *json)
+{
+	uint8_t *p = (uint8_t *)sl + OSPF_LSA_HEADER_SIZE + 8;
+	uint8_t *lim = (uint8_t *)sl + ntohs(sl->header.length);
+	json_object *json_mt = NULL;
+
+	for (; p + 4 <= lim; p += 4) {
+		uint32_t metric = (p[1] << 16) | (p[2] << 8) | p[3];
+
+		if (json) {
+			char key[8];
+
+			if (!json_mt)
+				json_mt = json_object_new_object();
+			snprintf(key, sizeof(key), "%u", p[0]);
+			json_object_int_add(json_mt, key, metric);
+		} else
+			vty_out(vty, "        MTID: %u  Metric: %u%s\n", p[0],
+				metric,
+				p[0] > 127 ? " (invalid MT-ID, ignored)" : "");
+	}
+	if (json_mt)
+		json_object_object_add(json, "mtIdMetrics", json_mt);
 }
 
 /* Show router-LSA detail information. */
@@ -7294,12 +7413,14 @@ static int show_summary_lsa_detail(struct vty *vty, struct ospf_lsa *lsa,
 				ip_masklen(sl->mask));
 			vty_out(vty, "        TOS: 0  Metric: %d\n",
 				GET_METRIC(sl->metric));
+			show_summary_lsa_mt_metrics(vty, sl, NULL);
 			vty_out(vty, "\n");
 		} else {
 			json_object_int_add(json, "networkMask",
 					    ip_masklen(sl->mask));
 			json_object_int_add(json, "tos0Metric",
 					    GET_METRIC(sl->metric));
+			show_summary_lsa_mt_metrics(vty, sl, json);
 		}
 	}
 
@@ -7320,12 +7441,14 @@ static int show_summary_asbr_lsa_detail(struct vty *vty, struct ospf_lsa *lsa,
 				ip_masklen(sl->mask));
 			vty_out(vty, "        TOS: 0  Metric: %d\n",
 				GET_METRIC(sl->metric));
+			show_summary_lsa_mt_metrics(vty, sl, NULL);
 			vty_out(vty, "\n");
 		} else {
 			json_object_int_add(json, "networkMask",
 					    ip_masklen(sl->mask));
 			json_object_int_add(json, "tos0Metric",
 					    GET_METRIC(sl->metric));
+			show_summary_lsa_mt_metrics(vty, sl, json);
 		}
 	}
 
@@ -10420,6 +10543,35 @@ DEFUN (ospf_distance_ospf,
 	return CMD_SUCCESS;
 }
 
+DEFPY (ospf_distance_source,
+       ospf_distance_source_cmd,
+       "distance (1-255)$distance A.B.C.D$router_id A.B.C.D$wildcard [ACCESSLIST4_NAME$acl]",
+       DISTANCE_STR
+       "Administrative distance\n"
+       "Neighbor router-id (originator of the LSA)\n"
+       "Wildcard mask (0.0.0.0 matches the router-id exactly)\n"
+       "Standard access-list selecting the prefixes from that neighbor\n")
+{
+	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
+
+	return ospf_distance_set(vty, ospf, distance, router_id, wildcard, acl);
+}
+
+DEFPY (no_ospf_distance_source,
+       no_ospf_distance_source_cmd,
+       "no distance (1-255) A.B.C.D$router_id A.B.C.D$wildcard [ACCESSLIST4_NAME]",
+       NO_STR
+       DISTANCE_STR
+       "Administrative distance\n"
+       "Neighbor router-id (originator of the LSA)\n"
+       "Wildcard mask (0.0.0.0 matches the router-id exactly)\n"
+       "Standard access-list selecting the prefixes from that neighbor\n")
+{
+	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
+
+	return ospf_distance_unset(vty, ospf, router_id, wildcard);
+}
+
 DEFUN (ip_ospf_mtu_ignore,
        ip_ospf_mtu_ignore_addr_cmd,
        "ip ospf mtu-ignore [A.B.C.D]",
@@ -10651,6 +10803,461 @@ DEFPY(ip_ospf_prefix_suppression, ip_ospf_prefix_suppression_addr_cmd,
 			}
 		}
 	}
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair, ip_ospf_packet_pair_cmd,
+      "ip ospf packet-pair [{interval (1-3600)$interval|probes (2-64)$probes|dscp (0-63)$dscp}]",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Time between samples\n"
+      "Seconds (default 60)\n"
+      "Packet pairs per sample\n"
+      "Number of pairs (default 10)\n"
+      "DSCP marking of probe packets\n"
+      "DSCP value (default 0)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	params->pp_enable = true;
+	SET_IF_PARAM(params, pp_enable);
+	params->pp_responder = false;
+	UNSET_IF_PARAM(params, pp_responder);
+
+	if (interval_str) {
+		params->pp_interval = interval;
+		SET_IF_PARAM(params, pp_interval);
+	} else {
+		params->pp_interval = OSPF_PP_INTERVAL_DEFAULT;
+		UNSET_IF_PARAM(params, pp_interval);
+	}
+
+	if (probes_str) {
+		params->pp_probes = probes;
+		SET_IF_PARAM(params, pp_probes);
+	} else {
+		params->pp_probes = OSPF_PP_PROBES_DEFAULT;
+		UNSET_IF_PARAM(params, pp_probes);
+	}
+
+	if (dscp_str) {
+		params->pp_dscp = dscp;
+		SET_IF_PARAM(params, pp_dscp);
+	} else {
+		params->pp_dscp = OSPF_PP_DSCP_DEFAULT;
+		UNSET_IF_PARAM(params, pp_dscp);
+	}
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair, no_ip_ospf_packet_pair_cmd,
+      "no ip ospf packet-pair [<responder|{interval (1-3600)|probes (2-64)|dscp (0-63)}>]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Only measure neighbors' probes and report the one-way results back\n"
+      "Time between samples\n"
+      "Seconds (default 60)\n"
+      "Packet pairs per sample\n"
+      "Number of pairs (default 10)\n"
+      "DSCP marking of probe packets\n"
+      "DSCP value (default 0)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	params->pp_enable = false;
+	UNSET_IF_PARAM(params, pp_enable);
+	params->pp_interval = OSPF_PP_INTERVAL_DEFAULT;
+	UNSET_IF_PARAM(params, pp_interval);
+	params->pp_probes = OSPF_PP_PROBES_DEFAULT;
+	UNSET_IF_PARAM(params, pp_probes);
+	params->pp_dscp = OSPF_PP_DSCP_DEFAULT;
+	UNSET_IF_PARAM(params, pp_dscp);
+	params->pp_responder = false;
+	UNSET_IF_PARAM(params, pp_responder);
+	UNSET_IF_PARAM(params, pp_smooth_weight);
+	UNSET_IF_PARAM(params, pp_step_threshold);
+	UNSET_IF_PARAM(params, pp_step_samples);
+	UNSET_IF_PARAM(params, pp_loss_adjust);
+	UNSET_IF_PARAM(params, pp_loss_weight);
+	UNSET_IF_PARAM(params, pp_hold_samples);
+	UNSET_IF_PARAM(params, pp_train_span);
+	UNSET_IF_PARAM(params, pp_sched_period);
+	UNSET_IF_PARAM(params, pp_smooth_window);
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+static void ospf_pp_set_train(struct ospf_if_params *params, uint16_t span,
+			      uint8_t count, uint16_t max, uint8_t skip,
+			      uint8_t est)
+{
+	params->pp_train_est = est;
+	params->pp_train_span = span;
+	SET_IF_PARAM(params, pp_train_span);
+	params->pp_train_count = count;
+	params->pp_train_max = max;
+	params->pp_train_skip = skip;
+}
+
+static void ospf_pp_set_sched(struct ospf_if_params *params, uint32_t period,
+			      uint32_t offset, uint16_t guard)
+{
+	params->pp_sched_period = period;
+	SET_IF_PARAM(params, pp_sched_period);
+	params->pp_sched_offset = offset;
+	params->pp_sched_guard = guard;
+}
+
+static void ospf_pp_set_window(struct ospf_if_params *params, uint8_t window,
+			       uint8_t pct)
+{
+	params->pp_smooth_window = window;
+	SET_IF_PARAM(params, pp_smooth_window);
+	params->pp_smooth_pct = pct;
+}
+
+DEFPY(ip_ospf_packet_pair_train, ip_ospf_packet_pair_train_cmd,
+      "ip ospf packet-pair train [{span (2-500)|count (1-16)|max-packets (8-1024)|head-skip (0-50)|estimate <median|fastest>$est}]",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Measure with packet trains instead of pairs (for satellite, cellular and other scheduled links)\n"
+      "Time each train should take at the bottleneck\n"
+      "Milliseconds (default 20)\n"
+      "Trains per sample\n"
+      "Number of trains (default 3)\n"
+      "Longest train\n"
+      "Packets (default 512)\n"
+      "Leading part of each train that is not timed\n"
+      "Percent (default 0)\n"
+      "Which train of a sample is reported\n"
+      "The median train (default)\n"
+      "The fastest train: capacity, but reads high where train rates vary\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	ospf_pp_set_train(IF_DEF_PARAMS(ifp), span_str ? span : 20,
+			  count_str ? count : PKTPAIR_TRAIN_COUNT_DEFAULT,
+			  max_packets_str ? max_packets
+					  : PKTPAIR_TRAIN_MAXLEN_DEFAULT,
+			  head_skip_str ? head_skip : 0,
+			  est && !strcmp(est, "fastest")
+				  ? PKTPAIR_TRAIN_EST_FASTEST
+				  : PKTPAIR_TRAIN_EST_MEDIAN);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair_train, no_ip_ospf_packet_pair_train_cmd,
+      "no ip ospf packet-pair train [{span (2-500)|count (1-16)|max-packets (8-1024)|head-skip (0-50)|estimate <median|fastest>$est}]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Measure with packet trains instead of pairs (for satellite, cellular and other scheduled links)\n"
+      "Time each train should take at the bottleneck\n"
+      "Milliseconds (default 20)\n"
+      "Trains per sample\n"
+      "Number of trains (default 3)\n"
+      "Longest train\n"
+      "Packets (default 512)\n"
+      "Leading part of each train that is not timed\n"
+      "Percent (default 0)\n"
+      "Which train of a sample is reported\n"
+      "The median train (default)\n"
+      "The fastest train: capacity, but reads high where train rates vary\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	UNSET_IF_PARAM(IF_DEF_PARAMS(ifp), pp_train_span);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair_schedule, ip_ospf_packet_pair_schedule_cmd,
+      "ip ospf packet-pair schedule period (1000-3600000) offset (0-3600000) [guard (0-10000)]",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Avoid sending around periodic boundaries (system clock, UTC)\n"
+      "Time between boundaries\n"
+      "Milliseconds\n"
+      "First boundary after the start of each period, from the epoch\n"
+      "Milliseconds\n"
+      "Keep this far from each boundary\n"
+      "Milliseconds (default 1000)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	ospf_pp_set_sched(IF_DEF_PARAMS(ifp), period, offset,
+			  guard_str ? guard : 1000);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair_schedule, no_ip_ospf_packet_pair_schedule_cmd,
+      "no ip ospf packet-pair schedule [period (1000-3600000) offset (0-3600000) [guard (0-10000)]]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Avoid sending around periodic boundaries (system clock, UTC)\n"
+      "Time between boundaries\n"
+      "Milliseconds\n"
+      "First boundary after the start of each period, from the epoch\n"
+      "Milliseconds\n"
+      "Keep this far from each boundary\n"
+      "Milliseconds (default 1000)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	UNSET_IF_PARAM(IF_DEF_PARAMS(ifp), pp_sched_period);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair_smoothing_window,
+      ip_ospf_packet_pair_smoothing_window_cmd,
+      "ip ospf packet-pair smoothing window (2-64) [percentile (1-100)]",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "How estimates are smoothed across samples\n"
+      "Use a percentile of the recent samples instead of a moving average\n"
+      "Samples\n"
+      "Percentile\n"
+      "Percent (default 50, the median)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	ospf_pp_set_window(IF_DEF_PARAMS(ifp), window,
+			   percentile_str ? percentile
+					  : PKTPAIR_SMOOTH_PERCENTILE_DEFAULT);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair_smoothing_window,
+      no_ip_ospf_packet_pair_smoothing_window_cmd,
+      "no ip ospf packet-pair smoothing window [(2-64) [percentile (1-100)]]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "How estimates are smoothed across samples\n"
+      "Use a percentile of the recent samples instead of a moving average\n"
+      "Samples\n"
+      "Percentile\n"
+      "Percent (default 50, the median)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+
+	UNSET_IF_PARAM(IF_DEF_PARAMS(ifp), pp_smooth_window);
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+/*
+ * Settings for pLEO satellite links such as Starlink: trains instead of
+ * pairs, no sending around the 15 s path reallocation (at :12, :27, :42
+ * and :57 past the minute), the median of the last 20 samples, and the
+ * speed reduced for measured loss.  Expands into the individual settings.
+ */
+DEFPY(ip_ospf_packet_pair_profile, ip_ospf_packet_pair_profile_cmd,
+      "[no] ip ospf packet-pair profile satellite",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Set several options at once for a kind of link\n"
+      "pLEO satellite (Starlink): trains, 15 s schedule, windowed median, loss-adjusted\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, pp_train_span);
+		UNSET_IF_PARAM(params, pp_sched_period);
+		UNSET_IF_PARAM(params, pp_smooth_window);
+		UNSET_IF_PARAM(params, pp_loss_adjust);
+	} else {
+		ospf_pp_set_train(params, 20, 3, 512, 10,
+				  PKTPAIR_TRAIN_EST_MEDIAN);
+		ospf_pp_set_sched(params, 15000, 12000, 1000);
+		ospf_pp_set_window(params, 20, 50);
+		params->pp_loss_adjust = PKTPAIR_LOSS_ADJUST_DELIVERY;
+		SET_IF_PARAM(params, pp_loss_adjust);
+	}
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair_loss, ip_ospf_packet_pair_loss_cmd,
+      "ip ospf packet-pair loss {adjust <none|delivery|tcp>$mode|weight (1-100)$lw|hold-samples (0-16)$hold}",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Packet loss accounting\n"
+      "Reduce the reported speed for measured loss\n"
+      "Report the measured capacity unchanged (default)\n"
+      "Capacity times the fraction of packets delivered\n"
+      "Steady-state TCP throughput at the measured loss and RTT, at most the capacity\n"
+      "Weight of each new sample in the loss rate\n"
+      "Percent (default 10)\n"
+      "Keep reporting the last speed through samples without valid pairs\n"
+      "Samples (default 3, 0 = withdraw at once)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (mode) {
+		params->pp_loss_adjust =
+			!strcmp(mode, "tcp")	    ? PKTPAIR_LOSS_ADJUST_TCP
+			: !strcmp(mode, "delivery") ? PKTPAIR_LOSS_ADJUST_DELIVERY
+						    : PKTPAIR_LOSS_ADJUST_NONE;
+		SET_IF_PARAM(params, pp_loss_adjust);
+	} else {
+		UNSET_IF_PARAM(params, pp_loss_adjust);
+	}
+	if (lw_str) {
+		params->pp_loss_weight = lw;
+		SET_IF_PARAM(params, pp_loss_weight);
+	} else {
+		UNSET_IF_PARAM(params, pp_loss_weight);
+	}
+	if (hold_str) {
+		params->pp_hold_samples = hold;
+		SET_IF_PARAM(params, pp_hold_samples);
+	} else {
+		UNSET_IF_PARAM(params, pp_hold_samples);
+	}
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair_loss, no_ip_ospf_packet_pair_loss_cmd,
+      "no ip ospf packet-pair loss [{adjust <none|delivery|tcp>|weight (1-100)|hold-samples (0-16)}]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Packet loss accounting\n"
+      "Reduce the reported speed for measured loss\n"
+      "Report the measured capacity unchanged (default)\n"
+      "Capacity times the fraction of packets delivered\n"
+      "Steady-state TCP throughput at the measured loss and RTT, at most the capacity\n"
+      "Weight of each new sample in the loss rate\n"
+      "Percent (default 10)\n"
+      "Keep reporting the last speed through samples without valid pairs\n"
+      "Samples (default 3, 0 = withdraw at once)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, pp_loss_adjust);
+	UNSET_IF_PARAM(params, pp_loss_weight);
+	UNSET_IF_PARAM(params, pp_hold_samples);
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair_smoothing, ip_ospf_packet_pair_smoothing_cmd,
+      "ip ospf packet-pair smoothing {weight (1-100)$weight|step-threshold (0-1000)$thr|step-samples (1-16)$samples}",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "How estimates are smoothed across samples\n"
+      "Weight of each new sample\n"
+      "Percent (default 25, 100 = latest sample only)\n"
+      "Reset to a new level when samples deviate by more than\n"
+      "Percent (default 30, 0 = never reset)\n"
+      "Consecutive deviating samples needed for a reset\n"
+      "Samples (default 2)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (weight_str) {
+		params->pp_smooth_weight = weight;
+		SET_IF_PARAM(params, pp_smooth_weight);
+	} else {
+		UNSET_IF_PARAM(params, pp_smooth_weight);
+	}
+	if (thr_str) {
+		params->pp_step_threshold = thr;
+		SET_IF_PARAM(params, pp_step_threshold);
+	} else {
+		UNSET_IF_PARAM(params, pp_step_threshold);
+	}
+	if (samples_str) {
+		params->pp_step_samples = samples;
+		SET_IF_PARAM(params, pp_step_samples);
+	} else {
+		UNSET_IF_PARAM(params, pp_step_samples);
+	}
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(no_ip_ospf_packet_pair_smoothing, no_ip_ospf_packet_pair_smoothing_cmd,
+      "no ip ospf packet-pair smoothing [{weight (1-100)|step-threshold (0-1000)|step-samples (1-16)}]",
+      NO_STR
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "How estimates are smoothed across samples\n"
+      "Weight of each new sample\n"
+      "Percent (default 25, 100 = latest sample only)\n"
+      "Reset to a new level when samples deviate by more than\n"
+      "Percent (default 30, 0 = never reset)\n"
+      "Consecutive deviating samples needed for a reset\n"
+      "Samples (default 2)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, pp_smooth_weight);
+	UNSET_IF_PARAM(params, pp_step_threshold);
+	UNSET_IF_PARAM(params, pp_step_samples);
+	UNSET_IF_PARAM(params, pp_smooth_window);
+
+	ospf_pp_if_config_changed(ifp);
+	return CMD_SUCCESS;
+}
+
+DEFPY(ip_ospf_packet_pair_responder, ip_ospf_packet_pair_responder_cmd,
+      "ip ospf packet-pair responder",
+      "IP Information\n"
+      "OSPF interface commands\n"
+      "Estimate link speed, RTT and jitter to neighbors using packet pairs\n"
+      "Only measure neighbors' probes and report the one-way results back\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	params->pp_enable = true;
+	SET_IF_PARAM(params, pp_enable);
+	params->pp_responder = true;
+	SET_IF_PARAM(params, pp_responder);
+	params->pp_interval = OSPF_PP_INTERVAL_DEFAULT;
+	UNSET_IF_PARAM(params, pp_interval);
+	params->pp_probes = OSPF_PP_PROBES_DEFAULT;
+	UNSET_IF_PARAM(params, pp_probes);
+	params->pp_dscp = OSPF_PP_DSCP_DEFAULT;
+	UNSET_IF_PARAM(params, pp_dscp);
+
+	ospf_pp_if_config_changed(ifp);
 	return CMD_SUCCESS;
 }
 
@@ -13015,6 +13622,10 @@ static int config_write_interface_one(struct vty *vty, struct vrf *vrf)
 				vty_out(vty, "\n");
 			}
 
+			/* RFC 4915 MT-ID output costs print. */
+			if (params == IF_DEF_PARAMS(ifp))
+				ospf_mtr_config_write_if(vty, ifp);
+
 			/* Hello Interval print. */
 			if (OSPF_IF_PARAM_CONFIGURED(params, v_hello)
 			    && params->v_hello != OSPF_HELLO_INTERVAL_DEFAULT) {
@@ -13242,6 +13853,109 @@ static int config_write_interface_one(struct vty *vty, struct vrf *vrf)
 						" ip ospf prefix-suppression");
 				if (params != IF_DEF_PARAMS(ifp) && rn)
 					vty_out(vty, " %pI4", &rn->p.u.prefix4);
+				vty_out(vty, "\n");
+			}
+
+			/* packet-pair print (interface-wide only). */
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    OSPF_IF_PARAM_CONFIGURED(params, pp_enable) &&
+			    params->pp_enable &&
+			    OSPF_IF_PARAM_CONFIGURED(params, pp_responder) &&
+			    params->pp_responder) {
+				vty_out(vty, " ip ospf packet-pair responder\n");
+			} else if (params == IF_DEF_PARAMS(ifp) &&
+				   OSPF_IF_PARAM_CONFIGURED(params, pp_enable) &&
+				   params->pp_enable) {
+				vty_out(vty, " ip ospf packet-pair");
+				if (OSPF_IF_PARAM_CONFIGURED(params, pp_interval))
+					vty_out(vty, " interval %u",
+						params->pp_interval);
+				if (OSPF_IF_PARAM_CONFIGURED(params, pp_probes))
+					vty_out(vty, " probes %u",
+						params->pp_probes);
+				if (OSPF_IF_PARAM_CONFIGURED(params, pp_dscp))
+					vty_out(vty, " dscp %u", params->pp_dscp);
+				vty_out(vty, "\n");
+			}
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    (OSPF_IF_PARAM_CONFIGURED(params, pp_smooth_weight) ||
+			     OSPF_IF_PARAM_CONFIGURED(params, pp_step_threshold) ||
+			     OSPF_IF_PARAM_CONFIGURED(params, pp_step_samples))) {
+				vty_out(vty, " ip ospf packet-pair smoothing");
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_smooth_weight))
+					vty_out(vty, " weight %u",
+						params->pp_smooth_weight);
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_step_threshold))
+					vty_out(vty, " step-threshold %u",
+						params->pp_step_threshold);
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_step_samples))
+					vty_out(vty, " step-samples %u",
+						params->pp_step_samples);
+				vty_out(vty, "\n");
+			}
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    (OSPF_IF_PARAM_CONFIGURED(params, pp_loss_adjust) ||
+			     OSPF_IF_PARAM_CONFIGURED(params, pp_loss_weight) ||
+			     OSPF_IF_PARAM_CONFIGURED(params, pp_hold_samples))) {
+				vty_out(vty, " ip ospf packet-pair loss");
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_loss_adjust))
+					vty_out(vty, " adjust %s",
+						pktpair_loss_adjust_str(
+							params->pp_loss_adjust));
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_loss_weight))
+					vty_out(vty, " weight %u",
+						params->pp_loss_weight);
+				if (OSPF_IF_PARAM_CONFIGURED(params,
+							     pp_hold_samples))
+					vty_out(vty, " hold-samples %u",
+						params->pp_hold_samples);
+				vty_out(vty, "\n");
+			}
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    OSPF_IF_PARAM_CONFIGURED(params, pp_train_span)) {
+				vty_out(vty, " ip ospf packet-pair train span %u",
+					params->pp_train_span);
+				if (params->pp_train_count !=
+				    PKTPAIR_TRAIN_COUNT_DEFAULT)
+					vty_out(vty, " count %u",
+						params->pp_train_count);
+				if (params->pp_train_max !=
+				    PKTPAIR_TRAIN_MAXLEN_DEFAULT)
+					vty_out(vty, " max-packets %u",
+						params->pp_train_max);
+				if (params->pp_train_skip)
+					vty_out(vty, " head-skip %u",
+						params->pp_train_skip);
+				if (params->pp_train_est ==
+				    PKTPAIR_TRAIN_EST_FASTEST)
+					vty_out(vty, " estimate fastest");
+				vty_out(vty, "\n");
+			}
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    OSPF_IF_PARAM_CONFIGURED(params, pp_sched_period)) {
+				vty_out(vty,
+					" ip ospf packet-pair schedule period %u offset %u",
+					params->pp_sched_period,
+					params->pp_sched_offset);
+				if (params->pp_sched_guard != 1000)
+					vty_out(vty, " guard %u",
+						params->pp_sched_guard);
+				vty_out(vty, "\n");
+			}
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    OSPF_IF_PARAM_CONFIGURED(params, pp_smooth_window)) {
+				vty_out(vty,
+					" ip ospf packet-pair smoothing window %u",
+					params->pp_smooth_window);
+				if (params->pp_smooth_pct !=
+				    PKTPAIR_SMOOTH_PERCENTILE_DEFAULT)
+					vty_out(vty, " percentile %u",
+						params->pp_smooth_pct);
 				vty_out(vty, "\n");
 			}
 
@@ -13747,13 +14461,21 @@ static int config_write_ospf_distance(struct vty *vty, struct ospf *ospf)
 		vty_out(vty, "\n");
 	}
 
-	for (rn = route_top(ospf->distance_table); rn; rn = route_next(rn))
-		if ((odistance = rn->info) != NULL) {
-			vty_out(vty, " distance %d %pFX %s\n",
-				odistance->distance, &rn->p,
-				odistance->access_list ? odistance->access_list
-						       : "");
-		}
+	for (rn = route_top(ospf->distance_table); rn; rn = route_next(rn)) {
+		struct in_addr mask, wildcard;
+
+		odistance = rn->info;
+		if (!odistance)
+			continue;
+
+		masklen2ip(rn->p.prefixlen, &mask);
+		wildcard.s_addr = ~mask.s_addr;
+		vty_out(vty, " distance %u %pI4 %pI4", odistance->distance, &rn->p.u.prefix4,
+			&wildcard);
+		if (odistance->access_list)
+			vty_out(vty, " %s", odistance->access_list);
+		vty_out(vty, "\n");
+	}
 	return 0;
 }
 
@@ -13873,6 +14595,9 @@ static int ospf_config_write_one(struct vty *vty, struct ospf *ospf)
 
 	if (ospf->forwarding_address_self)
 		vty_out(vty, " forwarding-address-self\n");
+
+	/* RFC 4915 Multi-Topology Routing print. */
+	ospf_mtr_config_write_router(vty, ospf);
 
 	/* proactive-arp print. */
 	if (ospf->proactive_arp != OSPF_PROACTIVE_ARP_DEFAULT) {
@@ -14044,6 +14769,7 @@ static void ospf_vty_if_init(void)
 
 	/* "ip ospf cost" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_cost_cmd);
+	ospf_mtr_vty_if_init();
 	install_element(INTERFACE_NODE, &no_ip_ospf_cost_cmd);
 
 	/* "ip ospf mtu-ignore" commands. */
@@ -14120,6 +14846,24 @@ static void ospf_vty_if_init(void)
 	/* "ip ospf prefix-suppression" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_prefix_suppression_addr_cmd);
 
+	/* "ip ospf packet-pair" commands. */
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_packet_pair_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_responder_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_smoothing_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_packet_pair_smoothing_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_loss_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_packet_pair_loss_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_train_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_packet_pair_train_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_schedule_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_packet_pair_schedule_cmd);
+	install_element(INTERFACE_NODE,
+			&ip_ospf_packet_pair_smoothing_window_cmd);
+	install_element(INTERFACE_NODE,
+			&no_ip_ospf_packet_pair_smoothing_window_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_packet_pair_profile_cmd);
+
 	/* "ip ospf neighbor-filter" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_neighbor_filter_addr_cmd);
 
@@ -14170,6 +14914,8 @@ static void ospf_vty_zebra_init(void)
 	install_element(OSPF_NODE, &no_ospf_distance_cmd);
 	install_element(OSPF_NODE, &no_ospf_distance_ospf_cmd);
 	install_element(OSPF_NODE, &ospf_distance_ospf_cmd);
+	install_element(OSPF_NODE, &ospf_distance_source_cmd);
+	install_element(OSPF_NODE, &no_ospf_distance_source_cmd);
 
 	/*Ospf garcefull restart helper configurations */
 	install_element(OSPF_NODE, &ospf_gr_helper_enable_cmd);
@@ -14565,6 +15311,9 @@ void ospf_vty_init(void)
 
 
 	install_default(OSPF_NODE);
+
+	/* RFC 4915 Multi-Topology Routing commands. */
+	ospf_mtr_vty_init();
 
 	/* "ospf router-id" commands. */
 	install_element(OSPF_NODE, &ospf_router_id_cmd);

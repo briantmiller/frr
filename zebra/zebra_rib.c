@@ -53,6 +53,9 @@
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_script.h"
 #include "zebra/zebra_tc.h"
+#include "zebra/zebra_link_cfg_if.h"
+#include "zebra/zebra_acl_group.h"
+#include "zebra/zebra_nat.h"
 
 DEFINE_MGROUP(ZEBRA, "zebra");
 
@@ -148,6 +151,7 @@ static const struct {
 			      META_QUEUE_OTHER},
 	[ZEBRA_ROUTE_TABLE] = {ZEBRA_ROUTE_TABLE, ZEBRA_TABLE_DISTANCE_DEFAULT, META_QUEUE_STATIC},
 	[ZEBRA_ROUTE_TABLE_DIRECT] = {ZEBRA_ROUTE_TABLE_DIRECT, ZEBRA_TABLEDIRECT_DISTANCE_DEFAULT, META_QUEUE_STATIC},
+	[ZEBRA_ROUTE_DHCP] = {ZEBRA_ROUTE_DHCP, ZEBRA_DHCP_DISTANCE_DEFAULT, META_QUEUE_STATIC},
 	[ZEBRA_ROUTE_LDP] = {ZEBRA_ROUTE_LDP, ZEBRA_LDP_DISTANCE_DEFAULT,
 			     META_QUEUE_OTHER},
 	[ZEBRA_ROUTE_VNC] = {ZEBRA_ROUTE_VNC, ZEBRA_EBGP_DISTANCE_DEFAULT,
@@ -5550,6 +5554,19 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_evpn_l2_nh_dplane_result(ctx);
 				break;
 
+			case DPLANE_OP_LINK_CREATE:
+			case DPLANE_OP_LINK_DELETE:
+			case DPLANE_OP_LINK_MASTER_SET:
+			case DPLANE_OP_LINK_BRPORT_SET:
+			case DPLANE_OP_LINK_OPTS_SET:
+			case DPLANE_OP_LINK_MTU_SET:
+				zebra_link_cfg_dplane_result(ctx);
+				break;
+			case DPLANE_OP_NAT_TC_INSTALL:
+			case DPLANE_OP_NAT_TC_DELETE:
+				zebra_nat_dplane_result(ctx);
+				break;
+
 			case DPLANE_OP_RULE_ADD:
 			case DPLANE_OP_RULE_DELETE:
 			case DPLANE_OP_RULE_UPDATE:
@@ -5584,6 +5601,8 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_TC_CLASS_DELETE:
 			case DPLANE_OP_TC_CLASS_UPDATE:
 			case DPLANE_OP_TC_FILTER_ADD:
+				zebra_acl_group_dplane_result(ctx);
+				break;
 			case DPLANE_OP_TC_FILTER_DELETE:
 			case DPLANE_OP_TC_FILTER_UPDATE:
 				break;

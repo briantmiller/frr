@@ -19,10 +19,12 @@
 #include "zclient.h"
 #include "vrf.h"
 
+#include "zebra/zebra_qos.h"
 #include "zebra/rtadv.h"
 #include "zebra_ns.h"
 #include "zebra_vrf.h"
 #include "zebra/interface.h"
+#include "zebra/zebra_dbw.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_router.h"
@@ -37,6 +39,8 @@
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
+#include "zebra/zebra_link_cfg_if.h"
+#include "zebra/zebra_dhcp.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
 
@@ -216,6 +220,8 @@ static int if_zebra_delete_hook(struct interface *ifp)
 	if (ifp->info) {
 		zebra_if = ifp->info;
 
+		zebra_qos_if_fini(ifp);
+
 		/* If we set protodown, clear our reason now from the kernel */
 		if (ZEBRA_IF_IS_PROTODOWN(zebra_if) && zebra_if->protodown_rc &&
 		    !ZEBRA_IF_IS_PROTODOWN_ONLY_EXTERNAL(zebra_if))
@@ -228,6 +234,8 @@ static int if_zebra_delete_hook(struct interface *ifp)
 			route_table_finish(zebra_if->ipv4_subnets);
 
 		rtadv_if_fini(zebra_if);
+
+		zebra_dbw_if_free(zebra_if);
 
 		bond = &zebra_if->bond_info;
 		if (bond && bond->mbr_zifs)
@@ -261,7 +269,11 @@ static int if_zebra_delete_hook(struct interface *ifp)
 
 		XFREE(MTYPE_ZIF_DESC, zebra_if->desc);
 
+		zebra_link_cfg_if_free(ifp);
+
 		event_cancel(&zebra_if->speed_update);
+
+		zebra_dhcp_if_free(zebra_if);
 
 		XFREE(MTYPE_ZINFO, zebra_if);
 	}
@@ -588,6 +600,10 @@ void if_add_update(struct interface *ifp)
 	if_data = ifp->info;
 	assert(if_data);
 
+	zebra_qos_if_added(ifp);
+	/* Configured links/masters may now be creatable or enslavable */
+	zebra_link_cfg_if_added(ifp);
+
 	if (if_data->multicast == IF_ZEBRA_DATA_ON)
 		if_set_flags(ifp, IFF_MULTICAST);
 	else if (if_data->multicast == IF_ZEBRA_DATA_OFF)
@@ -637,6 +653,9 @@ void if_add_update(struct interface *ifp)
 	}
 
 	frrtrace(2, frr_zebra, if_add_del_update, ifp, 1);
+
+	/* Interface may already be up when it is first learned. */
+	zebra_dhcp_if_up(ifp);
 }
 
 /* Install connected routes corresponding to an interface. */
@@ -783,6 +802,9 @@ void if_delete_update(struct interface **pifp)
 
 	frrtrace(2, frr_zebra, if_add_del_update, ifp, 0);
 
+	/* Stop the DHCP client and forget its lease. */
+	zebra_dhcp_if_delete(ifp);
+
 	/* Delete connected routes from the kernel. */
 	if_delete_connected(ifp);
 
@@ -799,6 +821,8 @@ void if_delete_update(struct interface **pifp)
 	zebra_interface_delete_update(ifp);
 
 	zebra_ns_unlink_ifp(ifp);
+
+	zebra_qos_if_removed(ifp);
 
 	/* Update ifindex after distributing the delete message.  This is in
 	   case any client needs to have the old value of ifindex available
@@ -820,6 +844,9 @@ void if_delete_update(struct interface **pifp)
 		       sizeof(struct zebra_l2info_brslave));
 		zebra_evpn_mac_ifp_del(ifp);
 	}
+
+	/* Configured links that vanished are re-evaluated (and re-created) */
+	zebra_link_cfg_if_deleted(ifp);
 
 	if (!ifp->configured) {
 		if (IS_ZEBRA_DEBUG_KERNEL)
@@ -1049,6 +1076,9 @@ void if_up(struct interface *ifp, bool install_connected)
 
 	if_handle_bond_speed_change(ifp);
 
+	rib_update_handle_vrf_all(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_KERNEL);
+
+	zebra_dhcp_if_up(ifp);
 	rib_update(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_KERNEL);
 }
 
@@ -1064,6 +1094,7 @@ void if_down(struct interface *ifp)
 	frr_timestamp(2, zif->down_last, sizeof(zif->down_last));
 
 	rtadv_stop_ra(ifp, true);
+	zebra_dhcp_if_down(ifp);
 	if_down_nhg_dependents(ifp);
 
 	/* Handle interface down for specific types for EVPN. Non-VxLAN
@@ -1722,6 +1753,7 @@ static void interface_update_l2info(struct zebra_dplane_ctx *ctx,
 	case ZEBRA_IF_VETH:
 	case ZEBRA_IF_BOND:
 	case ZEBRA_IF_DUMMY:
+	case ZEBRA_IF_BAREUDP:
 		break;
 	}
 }
@@ -2617,6 +2649,9 @@ static const char *zebra_ziftype_2str(enum zebra_iftype zif_type)
 	case ZEBRA_IF_DUMMY:
 		return "dummy";
 
+	case ZEBRA_IF_BAREUDP:
+		return "bareudp";
+
 	default:
 		return "Unknown";
 	}
@@ -2949,6 +2984,8 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 		vty_out(vty, "  bandwidth %u Mbps", ifp->bandwidth);
 		vty_out(vty, "\n");
 	}
+
+	zebra_dbw_show_if(vty, ifp, NULL);
 
 	for (rn = route_top(zebra_if->ipv4_subnets); rn; rn = route_next(rn)) {
 		if (!rn->info)
@@ -3329,6 +3366,8 @@ static void if_dump_vty_json(struct vty *vty, struct interface *ifp,
 	/* Bandwidth in Mbps */
 	if (ifp->bandwidth != 0)
 		json_object_int_add(json_if, "bandwidth", ifp->bandwidth);
+
+	zebra_dbw_show_if(vty, ifp, json_if);
 
 
 	/* IP addresses. */
@@ -4207,6 +4246,7 @@ void zebra_if_init(void)
 	/* Initialize interface and new hook. */
 	hook_register_prio(if_add, 0, if_zebra_new_hook);
 	hook_register_prio(if_del, 0, if_zebra_delete_hook);
+	zebra_dbw_init();
 
 	install_element(VIEW_NODE, &show_interface_cmd);
 	install_element(VIEW_NODE, &show_interface_vrf_all_cmd);

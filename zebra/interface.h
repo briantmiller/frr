@@ -89,9 +89,16 @@ enum zebra_if_flags {
 	((zif)->protodown_rc == ZEBRA_PROTODOWN_EXTERNAL)
 
 /* `zebra' daemon local interface structure. */
+struct zebra_link_cfg;
+struct zebra_dhcp_if;
+
 struct zebra_if {
 	/* back pointer to the interface */
 	struct interface *ifp;
+
+	/* Bandwidth detected by protocol daemons (zebra_dbw.c). */
+	uint8_t dbw_aggregate; /* enum zebra_dbw_aggregate */
+	struct zebra_dbw_if *dbw;
 
 	/* Event timer to batch  ICMPv6 join requests */
 	struct event *icmpv6_join_timer;
@@ -110,6 +117,9 @@ struct zebra_if {
 	/* MPLS configuration */
 	uint8_t mpls_config;
 
+	/* Stateful NAT role (enum zebra_nat_role) */
+	uint8_t nat_role;
+
 	/* Linkdown status */
 	bool linkdown, linkdownv6;
 
@@ -118,6 +128,9 @@ struct zebra_if {
 
 	/* Router advertise configuration. */
 	uint8_t rtadv_enable;
+
+	/* DHCPv4 client state ("ip address dhcp"), NULL when disabled */
+	struct zebra_dhcp_if *dhcp;
 
 	/* Installed addresses chains tree. */
 	struct route_table *ipv4_subnets;
@@ -190,6 +203,9 @@ struct zebra_if {
 	/* list of zebra_mac entries using this interface as destination */
 	struct list *mac_list;
 
+	/* Configured link type / master (see zebra_link_cfg.c), or NULL */
+	struct zebra_link_cfg *link_cfg;
+
 	/* Link fields - for sub-interfaces. */
 	ns_id_t link_nsid;
 	ifindex_t link_ifindex;
@@ -215,6 +231,9 @@ struct zebra_if {
 
 	/* The description of the interface */
 	char *desc;
+
+	/* QoS (service-policy) configuration and state */
+	struct zebra_if_qos *qos;
 };
 
 DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struct interface *ifp),
@@ -251,6 +270,7 @@ DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struc
 #define IS_ZEBRA_IF_IP6GRETAP(ifp)                                                                \
 	(((struct zebra_if *)(ifp->info))->zif_type == ZEBRA_IF_IP6GRETAP)
 
+#define IS_ZEBRA_IF_BAREUDP(ifp) (((struct zebra_if *)(ifp->info))->zif_type == ZEBRA_IF_BAREUDP)
 #define IS_ZEBRA_IF_DUMMY(ifp) (((struct zebra_if *)(ifp->info))->zif_type == ZEBRA_IF_DUMMY)
 
 #define IS_ZEBRA_IF_BRIDGE_SLAVE(ifp)					\

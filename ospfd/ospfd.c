@@ -47,6 +47,7 @@
 #include "ospfd/ospf_ldp_sync.h"
 #include "ospfd/ospf_gr.h"
 #include "ospfd/ospf_apiserver.h"
+#include "ospfd/ospf_mtr.h"
 
 
 DEFINE_QOBJ_TYPE(ospf);
@@ -681,6 +682,11 @@ void ospf_terminate(void)
 	prefix_list_delete_hook(NULL);
 	prefix_list_reset();
 
+	/* reverse access_list_init */
+	access_list_add_hook(NULL);
+	access_list_delete_hook(NULL);
+	access_list_reset();
+
 	/* Cleanup vrf info */
 	ospf_vrf_terminate();
 
@@ -830,6 +836,9 @@ static void ospf_finish_final(struct ospf *ospf)
 		}
 	}
 	route_table_finish(ospf->maxage_lsa);
+
+	/* RFC 4915: withdraw and free the additional topologies. */
+	ospf_mtr_finish(ospf);
 
 	if (ospf->old_table)
 		ospf_route_table_free(ospf->old_table);

@@ -37,6 +37,7 @@
 #include "zebra/if_netlink.h"
 #include "zebra/rule_netlink.h"
 #include "zebra/tc_netlink.h"
+#include "zebra/nat_netlink.h"
 #include "zebra/netconf_netlink.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/ge_netlink.h"
@@ -820,6 +821,10 @@ static bool netlink_error_is_expected(const struct nlsock *nl, int msg_type, int
 		case RTM_DELTUNNEL:
 		case RTM_GETTUNNEL:
 			return -errnum == EOPNOTSUPP;
+	        case RTM_NEWLINK:
+			return -errnum == EEXIST;
+                case RTM_DELLINK:
+			return -errnum == ENODEV || -errnum == ENOENT;
 		default:
 			return false;
 		}
@@ -1472,6 +1477,10 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_NH_FDB_DELETE:
 		return netlink_put_nh_fdb_update_msg(bth, ctx);
 
+	case DPLANE_OP_NAT_TC_INSTALL:
+	case DPLANE_OP_NAT_TC_DELETE:
+		return netlink_put_nat_tc_update_msg(bth, ctx);
+
 	case DPLANE_OP_NEIGH_INSTALL:
 	case DPLANE_OP_NEIGH_UPDATE:
 	case DPLANE_OP_NEIGH_DELETE:
@@ -1513,6 +1522,14 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 
 	case DPLANE_OP_GRE_SET:
 		return netlink_put_gre_set_msg(bth, ctx);
+
+	case DPLANE_OP_LINK_CREATE:
+	case DPLANE_OP_LINK_DELETE:
+	case DPLANE_OP_LINK_MASTER_SET:
+	case DPLANE_OP_LINK_BRPORT_SET:
+	case DPLANE_OP_LINK_OPTS_SET:
+	case DPLANE_OP_LINK_MTU_SET:
+		return netlink_put_link_msg(bth, ctx);
 
 	case DPLANE_OP_INTF_ADDR_ADD:
 	case DPLANE_OP_INTF_ADDR_DEL:

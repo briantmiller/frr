@@ -192,6 +192,59 @@ Standard Commands
    setups), though generally /32s are used.
 
 
+.. clicmd:: ip address dhcp
+
+   Obtain the IPv4 address of the interface from a DHCP server (RFC 2131).
+   Zebra broadcasts DHCPDISCOVER / DHCPREQUEST messages on the interface,
+   retransmitting with exponential back-off (4 to 64 seconds) until a server
+   answers.  When the lease is acknowledged zebra:
+
+   - installs the leased address with the subnet mask supplied by the server
+     (option 1; the classful mask is used if none is supplied),
+   - installs a default route towards the first router supplied by the server
+     (option 3).  The route has the type ``dhcp`` (``h`` in
+     :clicmd:`show ip route`) and an administrative distance of 254, so any
+     static or dynamically learned default route takes precedence,
+   - rewrites ``/etc/resolv.conf`` with the DNS servers (option 6) and domain
+     name (option 15) of every DHCP interface in the default VRF.  The original
+     file is kept in ``/etc/resolv.conf.frr-dhcp-orig`` and restored once no
+     DHCP lease provides DNS servers any more.
+
+   The lease is renewed with the leasing server at T1 (option 58, half of the
+   lease time by default) and with any server at T2 (option 59, 7/8 of the
+   lease time by default).  The address, default route and DNS servers are
+   removed when the lease expires, when the server answers with a DHCPNAK, or
+   when the command is removed (a DHCPRELEASE is sent to the server in that
+   case).  When the interface goes down the lease is kept and is verified
+   with the server (INIT-REBOOT) once the interface comes back up.
+
+   This command is currently only supported on Linux.
+
+.. clicmd:: show dhcp lease [json]
+
+   Display the DHCP client state and the current lease (address, subnet mask,
+   default gateway, DNS servers, domain name, DHCP server, and the time left
+   until renewal, rebinding and expiry) of every interface configured with
+   :clicmd:`ip address dhcp`.
+
+   ::
+
+      router# show dhcp lease
+      Interface eth0
+        State:             Bound
+        IP address:        192.168.10.23/24
+        Subnet mask:       255.255.255.0
+        Default gateway:   192.168.10.1
+        DNS servers:       192.168.10.1 1.1.1.1
+        Domain name:       example.net
+        DHCP server:       192.168.10.1
+        Lease obtained:    2026-10-06 18:07:56
+        Lease time:        1d00h00m00s
+        Renewal (T1) in:   11:59:12
+        Rebinding (T2) in: 20:59:12
+        Lease expires in:  23:59:12
+        Messages:          1 discover, 1 request, 0 release sent; 1 offer, 1 ack, 0 nak received
+
 .. clicmd:: description DESCRIPTION ...
 
    Set description for the interface.
@@ -217,6 +270,28 @@ Standard Commands
    calculating OSPF cost. This command does not affect the actual device
    configuration.
 
+.. clicmd:: detected-bandwidth aggregate <max|sum>
+
+   Protocol daemons can report the bandwidth they detect towards their
+   next hops on an interface, for example with ``ip ospf packet-pair`` or
+   ``ip nhrp packet-pair``. zebra keeps these values separately for each
+   reporting daemon, so OSPF and NHRP (or several instances of one
+   protocol) can report for the same interface, even for the same next
+   hop, without overwriting each other. For every daemon zebra also
+   derives one bandwidth for the interface from that daemon's next hops,
+   separately for the outbound (local to next hop) and inbound (next hop
+   to local) direction. When a daemon has several next hops on the
+   interface (several OSPF neighbors on a broadcast network, several NHRP
+   NHSes or registered clients on a tunnel), this command selects whether
+   that is the bandwidth of the fastest next hop (``max``, the default) or
+   the sum over all next hops (``sum``).
+
+   Per next hop, the one-way measurement is used when the daemon has one,
+   otherwise its round-trip estimate, which is a lower bound for both
+   directions. Values are removed when the daemon withdraws them or
+   disconnects from zebra. They are informational and do not change
+   ``bandwidth`` or route selection.
+
 
 .. clicmd:: link-detect
 
@@ -226,6 +301,357 @@ Standard Commands
    link-state via the ``IFF_RUNNING`` flag.
 
    In FRR, link-detect is on by default.
+
+A link that zebra creates with one of the ``link-type`` commands below is
+brought up (administratively) once it exists and its settings, ``master`` and
+``mtu`` have been applied, so it does not need an address configured on it to
+come up. Configure ``shutdown`` on the interface to keep it down. Both ends of
+a ``veth`` pair are brought up. This is done once for each kernel link: when
+zebra starts it also brings up a matching link that already exists, but it
+does not force a link up again that someone sets down later.
+
+.. clicmd:: link-type bridge
+
+   Have zebra create this interface as a Linux bridge using netlink. The
+   bridge settings are configured with ``bridge <setting>`` (see below).
+
+.. clicmd:: link-type dummy
+
+   Have zebra create this interface as a Linux dummy interface using netlink.
+   A dummy interface is not attached to anything and is typically used to
+   carry addresses (for example a stable loopback-style address for a
+   routing protocol).
+
+.. clicmd:: link-type veth peer IFNAME
+
+   Create this interface as one end of a veth pair; ``IFNAME`` is the name of
+   the peer end, which the kernel creates together with this interface.
+
+.. clicmd:: link-type vlan parent IFNAME id (1-4094) [encapsulation <dot1q|q-in-q>]
+
+   Create this interface as a VLAN on top of ``IFNAME``. Both ``parent`` and
+   ``id`` are required. Encapsulation defaults to ``dot1q`` (802.1Q);
+   ``q-in-q`` uses 802.1ad. Creation is deferred until the parent exists.
+
+.. clicmd:: link-type gre [local A.B.C.D] [dev IFNAME] remote <A.B.C.D|any> [key (0-4294967295)] [ttl (1-255)] [tos (0-255)]
+
+   Create this interface as a standard (IPv4) GRE tunnel. At least one of
+   ``local`` or ``dev`` is required. ``remote`` is an address or ``any``.
+   ``key``, ``ttl`` and ``tos`` are optional.
+
+.. clicmd:: link-type vxlan vni (1-16777215) [{local A.B.C.D|remote A.B.C.D|dev IFNAME|dstport (1-65535)|ttl (1-255)|tos (0-255)|learning <on|off>}]
+
+   Create this interface as a VXLAN tunnel endpoint with an IPv4 underlay.
+   ``vni`` is required and comes first; the other parameters may follow in any
+   order. ``remote`` is a unicast peer or a multicast group; a
+   multicast group requires ``dev``, the underlay device that joins it.
+   ``dstport`` defaults to 4789, the IANA port (the kernel's own default is
+   8472). ``learning off`` is what EVPN deployments use. Creation waits until
+   ``dev`` exists. Changing the parameters re-creates the interface.
+
+.. clicmd:: link-type bareudp dstport (1-65535) ethertype <ipv4|ipv6|mpls-unicast|mpls-multicast> [{srcport-min (1-65535)|multiproto}]
+
+   Create this interface as a bare UDP tunnel (RFC 7510 style, with no
+   encapsulation header besides UDP). ``dstport`` is the UDP port to listen
+   on and ``ethertype`` is the payload carried; both are required. Typical use
+   is MPLS-over-UDP (``dstport 6635 ethertype mpls-unicast``). ``srcport-min``
+   sets the lowest source port used for entropy. ``multiproto`` additionally
+   accepts IPv6 (for ``ipv4``) or MPLS multicast (for ``mpls-unicast``) on
+   the same device.
+
+   The device carries no tunnel endpoints: the remote address and the label or
+   route are provided by the routes that use the device (for example lightweight
+   tunnel routes). Requires a kernel built with ``CONFIG_BAREUDP``.
+
+.. clicmd:: link-type bond [mode <balance-rr|active-backup|balance-xor|broadcast|802-3ad|balance-tlb|balance-alb>]
+
+   Create this interface as a Linux bonding device. ``mode`` is what the
+   kernel shows in ``/sys/class/net/bondN/bonding/mode`` (``802-3ad`` is the
+   kernel's ``802.3ad``, the CLI cannot contain a dot); without it the kernel
+   default, ``balance-rr``, is used. The mode is part of the definition: the
+   kernel only allows changing it while the bond is down and has no slaves, so
+   a different mode deletes and re-creates the bond. Slaves are added with
+   ``master`` on the slave interface and are enslaved again after a
+   re-creation.
+
+   All the other parameters are set with the ``bond`` commands below.
+
+.. clicmd:: bond <setting> VALUE
+
+   Set a parameter of this interface when it is a bond. The settings are the
+   files in ``/sys/class/net/bondN/bonding/`` with underscores replaced by
+   hyphens, and take the same values (``on`` and ``off`` for 0 and 1, and the
+   kernel's names where it has them). They are written through netlink, in
+   place, and again when the bond is re-created. ``no bond <setting>`` puts
+   the kernel default back (``ad-actor-system`` has none and is left alone).
+
+   ``miimon``, ``updelay``, ``downdelay``, ``use-carrier``, ``peer-notif-delay``
+      Link monitoring through the interface state.
+
+   ``arp-interval``, ``arp-validate``, ``arp-all-targets``, ``missed-max``
+      ARP monitoring. The probed addresses are given with ``bond
+      arp-ip-target`` (up to 16) and ``bond ns-ip6-target`` (IPv6).
+
+   ``primary``, ``primary-reselect``, ``fail-over-mac``, ``resend-igmp``, ``num-grat-arp``, ``all-slaves-active``, ``min-links``
+      Slave selection and failover.
+
+   ``xmit-hash-policy``, ``packets-per-slave``, ``lp-interval``, ``tlb-dynamic-lb``
+      Transmit distribution. ``xmit-hash-policy`` is ``layer2``, ``layer3-4``,
+      ``layer2-3``, ``encap2-3``, ``encap3-4`` or ``vlan-srcmac``.
+
+   ``lacp-rate``, ``lacp-active``, ``ad-select``, ``ad-actor-sys-prio``, ``ad-user-port-key``, ``ad-actor-system``, ``coupled-control``
+      802.3ad (LACP).
+
+   The kernel decides whether a setting can be applied: some only apply in
+   some modes, some only while the bond is down or without slaves, and
+   ``miimon`` and ``arp-interval`` exclude one another. Every setting is
+   sent on its own, so one the kernel refuses is logged and does not stop the
+   others; it is not retried until its value changes or the bond is
+   re-created. Configure a bond with its mode and settings together, before it
+   has slaves. ``primary`` is applied once that interface exists. The
+   read-only files (``slaves``, ``mii_status``, ``ad_*`` status, ...) and
+   ``active_slave`` and ``queue_id`` (runtime state) are not configurable.
+
+.. clicmd:: no link-type [...]
+
+   Remove the link-type configuration. Zebra deletes the kernel interface it
+   created. Changing a link-type's parameters deletes and re-creates the
+   interface. This must be done before ``no interface NAME`` can succeed,
+   since an interface that still exists in the kernel cannot be removed from
+   the configuration.
+
+   If a configured interface is removed from the kernel by other means, zebra
+   re-creates it.
+
+.. clicmd:: master IFNAME
+
+   Enslave this interface to ``IFNAME`` (for example a bridge). Works for any
+   interface, whether or not zebra created it. ``no master`` releases it.
+
+.. clicmd:: mtu (68-65535)
+
+   Set the MTU of this interface in the kernel. Works for any interface,
+   whether or not zebra created it. The MTU is applied when it is configured
+   and again whenever the interface is created or re-created. It is not
+   enforced continuously: if someone else changes the MTU afterwards, zebra
+   leaves it alone.
+
+   ``no mtu`` puts back the MTU the interface had before zebra changed it
+   (unless it has been changed by someone else since). A value the kernel
+   refuses, for example a VLAN MTU larger than its parent's, is logged and not
+   retried until the command is entered again, so configure the parent first.
+
+.. clicmd:: bridge-vlan (1-4094) [to (1-4094)] <on|off|untagged|private>
+
+   Configure the VLAN membership of this interface when it is a bridge port
+   (see ``master``). Applied once the interface is enslaved to a bridge and
+   applied again if the interface or the bridge is re-created. May be given
+   for several VLANs; a range expands to one setting per VLAN.
+
+   ``on``
+      Tagged member of the VLAN.
+
+   ``untagged``
+      Member of the VLAN; frames leave the port untagged.
+
+   ``private``
+      Tagged member of the VLAN and the port is isolated: it can only
+      communicate with non-isolated ports. The kernel only has a per-port
+      isolation flag, so any ``private`` VLAN isolates the whole port; the
+      flag is cleared again when the last ``private`` VLAN is removed.
+
+   ``off``
+      Not a member. Removes the VLAN if present, for example the default
+      VLAN 1 that the kernel adds to every new bridge port.
+
+   ``no bridge-vlan`` removes the setting, and a membership zebra added.
+
+.. clicmd:: bridge-pvid (1-4094)
+
+   Native VLAN of this interface as a bridge port: untagged frames it
+   receives are classified into this VLAN. The VLAN should also be a member
+   (``on``, ``untagged`` or ``private``).
+
+.. clicmd:: [no] bridge SETTING VALUE
+
+   Settings of this interface when it is a Linux bridge, whether zebra
+   created it or not. They are applied in place (the bridge is not
+   re-created) and applied again if the bridge is re-created. Booleans take
+   ``on`` or ``off``. ``no bridge SETTING`` removes the setting and puts the
+   kernel default back. The kernel default is given where it matters. Times
+   in seconds are converted for the kernel; the multicast intervals are in
+   centiseconds, like ``ip link``.
+
+   ``bridge stp <on|off>``
+      Spanning tree protocol (kernel STP).
+
+   ``bridge ageing-time (0-10000)``
+      FDB ageing time in seconds (kernel default 300).
+
+   ``bridge forward-delay (2-30)``
+      STP forward delay in seconds (kernel default 15).
+
+   ``bridge hello-time (1-10)``
+      STP hello time in seconds (kernel default 2).
+
+   ``bridge max-age (6-40)``
+      STP max age in seconds (kernel default 20).
+
+   ``bridge priority (0-65535)``
+      STP bridge priority (kernel default 32768).
+
+   ``bridge vlan-filtering <on|off>``
+      VLAN filtering.
+
+   ``bridge vlan-protocol <dot1q|dot1ad>``
+      VLAN ethertype used by the bridge.
+
+   ``bridge vlan-default-pvid (0-4094)``
+      Default PVID given to new ports, 0 for none (kernel default 1).
+
+   ``bridge vlan-stats <on|off>``
+      Per-VLAN statistics.
+
+   ``bridge vlan-stats-per-port <on|off>``
+      Per-VLAN per-port statistics.
+
+   ``bridge group-fwd-mask (0-65535)``
+      Bitmask of link-local group addresses (01-80-C2-00-00-0X) the bridge forwards.
+
+   ``bridge group-address X:X:X:X:X:X``
+      Destination address of STP frames.
+
+   ``bridge multicast-snooping <on|off>``
+      IGMP/MLD snooping.
+
+   ``bridge multicast-router <disabled|auto|enabled>``
+      Whether the bridge itself is a multicast router.
+
+   ``bridge multicast-querier <on|off>``
+      Act as IGMP/MLD querier.
+
+   ``bridge multicast-query-use-ifaddr <on|off>``
+      Use the bridge address as source of IGMP queries.
+
+   ``bridge multicast-stats <on|off>``
+      Multicast statistics.
+
+   ``bridge multicast-igmp-version (2-3)``
+      IGMP version.
+
+   ``bridge multicast-mld-version (1-2)``
+      MLD version.
+
+   ``bridge multicast-hash-max (1-4294967295)``
+      Maximum multicast group hash table size.
+
+   ``bridge multicast-last-member-count (1-4294967295)``
+      Last member query count (kernel default 2).
+
+   ``bridge multicast-startup-query-count (1-4294967295)``
+      Startup query count (kernel default 2).
+
+   ``bridge multicast-last-member-interval (0-4294967295)``
+      Last member query interval, centiseconds (kernel default 100).
+
+   ``bridge multicast-membership-interval (0-4294967295)``
+      Group membership interval, centiseconds (kernel default 26000).
+
+   ``bridge multicast-querier-interval (0-4294967295)``
+      Other querier present interval, centiseconds (kernel default 25500).
+
+   ``bridge multicast-query-interval (0-4294967295)``
+      Query interval, centiseconds (kernel default 12500).
+
+   ``bridge multicast-query-response-interval (0-4294967295)``
+      Query response interval, centiseconds (kernel default 1000).
+
+   ``bridge multicast-startup-query-interval (0-4294967295)``
+      Startup query interval, centiseconds (kernel default 3125).
+
+   ``bridge fdb-max-learned (0-4294967295)``
+      Maximum number of learned FDB entries, 0 for no limit.
+
+.. clicmd:: [no] bridge-port SETTING VALUE
+
+   Settings of this interface when it is a bridge port (see ``master``),
+   whether zebra enslaved it or not. They are applied once the interface is
+   enslaved to a bridge and applied again if the interface or the bridge is
+   re-created. Removing a setting puts the kernel default back.
+   ``bridge-port isolated`` takes precedence over the isolation implied by a
+   ``private`` ``bridge-vlan``.
+
+   ``bridge-port state <disabled|listening|learning|forwarding|blocking>``
+      STP state of the port.
+
+   ``bridge-port priority (0-255)``
+      STP port priority (kernel default 32).
+
+   ``bridge-port cost (0-4294967295)``
+      STP path cost, 0 for automatic.
+
+   ``bridge-port hairpin <on|off>``
+      Hairpin mode: reflect frames back out of the port they came in on.
+
+   ``bridge-port bpdu-guard <on|off>``
+      Disable the port if it receives a BPDU.
+
+   ``bridge-port root-block <on|off>``
+      Do not let the port become a root port.
+
+   ``bridge-port fast-leave <on|off>``
+      Multicast fast leave.
+
+   ``bridge-port learning <on|off>``
+      Learn MAC addresses on the port (kernel default on).
+
+   ``bridge-port unicast-flood <on|off>``
+      Flood unknown unicast to the port (kernel default on).
+
+   ``bridge-port multicast-flood <on|off>``
+      Flood unknown multicast to the port (kernel default on).
+
+   ``bridge-port broadcast-flood <on|off>``
+      Flood broadcast to the port (kernel default on).
+
+   ``bridge-port multicast-to-unicast <on|off>``
+      Send multicast as unicast to the port.
+
+   ``bridge-port proxy-arp <on|off>``
+      Proxy ARP.
+
+   ``bridge-port proxy-arp-wifi <on|off>``
+      Proxy ARP for wireless clients.
+
+   ``bridge-port neigh-suppress <on|off>``
+      ARP/ND suppression.
+
+   ``bridge-port neigh-vlan-suppress <on|off>``
+      Per-VLAN ARP/ND suppression.
+
+   ``bridge-port vlan-tunnel <on|off>``
+      VLAN to tunnel id mapping.
+
+   ``bridge-port isolated <on|off>``
+      Isolate the port from other isolated ports (overrides private VLANs).
+
+   ``bridge-port locked <on|off>``
+      Locked port: drop traffic from addresses not in the FDB.
+
+   ``bridge-port mab <on|off>``
+      MAC authentication bypass on a locked port.
+
+   ``bridge-port multicast-router <disabled|learning|permanent|temp>``
+      Multicast router state of the port.
+
+   ``bridge-port group-fwd-mask (0-65535)``
+      Link-local group addresses forwarded through this port.
+
+   ``bridge-port multicast-max-groups (0-4294967295)``
+      Maximum multicast groups learned on the port, 0 for no limit.
+
+   ``bridge-port multicast-eht-hosts-limit (0-4294967295)``
+      Maximum explicit-host-tracking hosts per port.
 
 .. _link-parameters-commands:
 
@@ -403,6 +829,910 @@ outgoing interface
 .. clicmd:: pbr nexthop-resolve
 
    Resolve PBR nexthop via ip neigh tracking
+
+.. _zebra-qos:
+
+Class Based QoS
+===============
+
+*Zebra* can shape traffic leaving an interface with a class based queueing
+configuration modelled after Cisco class-based weighted fair queueing (CBWFQ).
+On Linux the configuration is programmed as an ``htb`` queueing discipline
+(or ``hfsc``, see :ref:`zebra-qos-hfsc`), one class per policy-map class and
+``flower`` filters for classification. The kernel needs ``sch_htb`` (or
+``sch_hfsc``), ``cls_flower`` and ``act_gact`` (filter chains with ``goto
+chain`` actions are used).
+
+Traffic is classified with *class-maps*, the classes are given bandwidth
+guarantees, ceilings, priorities and queue limits in a *policy-map*, and the
+policy-map is attached to the output side of an interface:
+
+.. code-block:: frr
+
+   access-list VOICE seq 5 deny 10.1.1.0/24
+   access-list VOICE seq 10 permit 10.0.0.0/8
+   access-list WEB seq 5 permit ip any host 192.0.2.80
+   !
+   class-map match-any VOICE
+    match access-group name VOICE
+    match ip dscp ef cs5
+   exit
+   !
+   class-map match-all WEB-AF
+    match access-group name WEB
+    match ip dscp af11 af12
+   exit
+   !
+   class-map match-all BULK
+    match ip dscp cs1
+   exit
+   !
+   policy-map CHILD
+    class BULK
+     bandwidth percent 30
+     queue-limit 200 packets
+    exit
+    class class-default
+     bandwidth percent 70
+    exit
+   exit
+   !
+   policy-map PARENT
+    class VOICE
+     bandwidth 5mbps
+     max-bandwidth percent 50
+     priority 0
+     queue-limit 64 packets
+    exit
+    class WEB-AF
+     bandwidth percent 20
+     priority 2
+     service-policy CHILD
+    exit
+    class class-default
+     bandwidth percent 10
+     max-bandwidth 15mbps
+    exit
+   exit
+   !
+   interface eth0
+    qos bandwidth 20mbps
+    service-policy output PARENT
+   exit
+
+Rates are given in bits per second and accept the ``k``, ``m`` and ``g`` SI
+suffixes, optionally followed by ``bps`` or ``bit`` (``512k``, ``20mbps``,
+``1.5g``).
+
+Class-maps
+----------
+
+.. clicmd:: class-map [match-any|match-all] NAME
+
+   Create a class-map and enter its configuration node. With ``match-all``
+   (the default) a packet must satisfy every match statement, with
+   ``match-any`` at least one of them. ``class-default`` is reserved.
+
+.. clicmd:: match access-group name ACCESSLIST
+
+   Match packets permitted by the access-list of that name. An extended
+   access-list (:clicmd:`ip access-list extended NAME`) of that name takes
+   precedence; otherwise the IPv4 and/or IPv6 access-lists of that name are
+   used. An IPv4 and an IPv6 access-list may share the name, the class then
+   matches both families. Access-lists are evaluated with first-match
+   semantics, so ``deny`` entries exclude packets. A ``match-all`` class-map
+   can reference at most one access-list. A class referencing an access-list
+   that does not exist matches nothing. Changing the access-list updates
+   every interface using it.
+
+   Standard entries match the *source* address of the packet, like a Cisco
+   standard access-list:
+
+   .. code-block:: frr
+
+      access-list STD permit 10.0.0.0/8
+      access-list STD permit 172.16.0.0 0.0.255.255
+      ipv6 access-list STD permit 2001:db8::/32
+
+   Extended entries match the source and/or the destination address. Each
+   side is ``any``, ``host ADDRESS`` or ``ADDRESS WILDCARD``; wildcard bits
+   that are set are ignored and may be non-contiguous:
+
+   .. code-block:: frr
+
+      ! from 172.16.0.0/24 to 192.0.2.84 - 192.0.2.87
+      access-list EXT seq 10 permit ip 172.16.0.0 0.0.0.255 192.0.2.84 0.0.0.3
+      ! anything towards one server, but not from one client
+      access-list EXT seq 5 deny ip host 172.16.0.1 host 192.0.2.90
+      access-list EXT seq 15 permit ip any host 192.0.2.90
+      ! host .1 of any 172.16.X.0/24
+      access-list EXT seq 20 permit ip 172.16.0.1 0.0.255.0 any
+      ! IPv6: from one host to 2001:db8:2::/64
+      ipv6 access-list EXT seq 5 permit ipv6 host 2001:db8:1::1 2001:db8:2:: ::ffff:ffff:ffff:ffff
+      !
+      class-map match-any EXT
+       match access-group name EXT
+      exit
+
+   Only addresses are matched by these access-lists. To match protocols,
+   ports, TCP flags, VLAN tags, MPLS labels and other header fields, use an
+   extended access-list.
+
+.. clicmd:: match ip dscp DSCP...
+
+   Match packets (IPv4 and IPv6) carrying any of the given DSCP values. Values
+   are numbers (0-63) or names (``default``, ``cs0``-``cs7``, ``af11``-``af43``,
+   ``ef``). All DSCP values of a class-map form a single match statement: in a
+   ``match-all`` class-map a packet must be permitted by the access-list *and*
+   carry one of the DSCP values.
+
+.. clicmd:: match any
+
+   Match every packet.
+
+Extended access-lists
+---------------------
+
+Extended access-lists follow the syntax of Cisco IOS ``ip access-list
+extended`` and extend it with every match key of the Linux tc flower
+classifier (see ``man tc-flower``), from Ethernet addresses and VLAN tags to
+MPLS label stacks, ARP fields, tunnel metadata and connection tracking
+state. They are used by class-maps (``match access-group name NAME``) and
+for interface access control (:clicmd:`ip access-group NAME <in|out>`), each
+entry is installed as one or more tc flower filters.
+
+.. clicmd:: ip access-list extended NAME
+
+   Create the access-list and enter its configuration node.
+
+.. clicmd:: [SEQ] <permit|deny> PROTOCOL ...
+
+   Add an entry. Without a sequence number the entry is appended with the
+   highest sequence number plus 10. Entries are evaluated in sequence order
+   and the first matching entry decides: ``permit`` selects the packet for
+   the class, ``deny`` excludes it (the evaluation continues with the next
+   match statement of the class-map). The entry is checked when it is
+   entered and stored in a canonical form (port and protocol names become
+   numbers, options are put in a fixed order), which ``show running-config``
+   displays.
+
+.. clicmd:: [SEQ] remark LINE
+
+   Add a comment.
+
+.. clicmd:: no SEQ
+
+.. clicmd:: no <permit|deny|remark> LINE
+
+   Remove an entry by sequence number or by its text.
+
+An entry is ``permit`` or ``deny`` followed by::
+
+   PROTOCOL SOURCE [PORTS] DESTINATION [PORTS] [ICMP-MESSAGE] [OPTION...]
+   arp|rarp|mpls|mpls-multicast|pppoe|cfm [OPTION...]
+   ethertype <any|0xHHHH|NAME> [OPTION...]
+
+``PROTOCOL`` is ``ip`` (any IPv4 packet), ``ipv6``, an IP protocol name
+(``tcp``, ``udp``, ``sctp``, ``icmp``, ``icmpv6``, ``igmp``, ``gre``, ``esp``,
+``ahp``, ``ospf``, ``pim``, ``l2tp``...) or number. The address family of an
+IP protocol follows from the addresses; with ``any`` on both sides it is
+IPv4, ``::/0`` selects IPv6 (``tcp ::/0 any eq 80``). ``SOURCE`` and ``DESTINATION`` are
+``any``, ``host ADDRESS``, ``PREFIX/LEN`` or ``ADDRESS WILDCARD`` (bits set in
+the wildcard are ignored and may be non-contiguous). For ``tcp``, ``udp`` and
+``sctp`` each address may be followed by ``eq PORT``, ``neq PORT``, ``lt
+PORT``, ``gt PORT`` or ``range PORT PORT``; ports are numbers or the usual
+names (``www``, ``domain``, ``bgp``...). For ``icmp`` and ``icmpv6`` the
+destination may be followed by a message name (``echo``, ``echo-reply``,
+``unreachable``, ``packet-too-big``...) or a type and optional code.
+
+The non IP protocols select the ethertype: ``arp``, ``rarp``, ``mpls``
+(unicast), ``mpls-multicast``, ``pppoe`` (session stage), ``cfm`` (802.1ag)
+or any other ``ethertype``; ``ethertype any`` matches every frame.
+
+Options, in any order (masked values are ``VALUE/MASK``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 30 35
+
+   * - Option
+     - tc flower key
+     - Notes
+   * - ``dscp DSCP``, ``precedence PREC``, ``ecn ECN``, ``ip-tos TOS[/MASK]``
+     - ``ip_tos``
+     - IP only; may be combined when they do not overlap
+   * - ``ttl OP VALUE``, ``hop-limit OP VALUE``
+     - ``ip_ttl``
+     - ``eq``, ``neq``, ``lt``, ``gt``, ``range``
+   * - ``fragments``, ``ip-flags [no]frag/[no]firstfrag``
+     - ``ip_flags``
+     - ``fragments``: non-initial fragments, like Cisco
+   * - ``established``, ``syn``, ``ack``, ``fin``, ``rst``, ``psh``, ``urg``,
+       ``ece``, ``cwr``, ``ns``, ``match-all +FLAG -FLAG...``,
+       ``tcp-flags VALUE/MASK``
+     - ``tcp_flags``
+     - ``established``: ACK or RST set
+   * - ``icmp-type TYPE[/MASK]``, ``icmp-code CODE[/MASK]``
+     - ``type``, ``code``
+     -
+   * - ``spi SPI``
+     - ``spi``
+     - ``esp`` or ``ahp``
+   * - ``l2tpv3-sid SID``
+     - ``l2tpv3_sid``
+     - ``l2tp``
+   * - ``src-mac MAC[/MASK]``, ``dst-mac MAC[/MASK]``
+     - ``src_mac``, ``dst_mac``
+     -
+   * - ``vlan-id ID``, ``vlan-prio PRIO``, ``vlan-tpid 802.1q|802.1ad``
+     - ``vlan_id``, ``vlan_prio``, ``vlan_ethtype``
+     - the outer tag; the filter protocol becomes the TPID
+   * - ``cvlan-id ID``, ``cvlan-prio PRIO``
+     - ``cvlan_id``, ``cvlan_prio``, ``cvlan_ethtype``
+     - the inner tag of 802.1ad (QinQ) frames
+   * - ``num-of-vlans N``
+     - ``num_of_vlans``
+     -
+   * - ``mpls-label``, ``mpls-tc``, ``mpls-bos``, ``mpls-ttl``
+     - ``mpls_label``, ``mpls_tc``, ``mpls_bos``, ``mpls_ttl``
+     - the top label stack entry
+   * - ``lse depth N [label L] [tc T] [bos B] [ttl T]``
+     - ``mpls lse``
+     - any label stack entry, may be repeated
+   * - ``pppoe-sid SID``, ``ppp-proto PROTO``
+     - ``pppoe_sid``, ``ppp_proto``
+     - ``pppoe``
+   * - ``arp-op request|reply|OP``, ``arp-sip PREFIX``, ``arp-tip PREFIX``,
+       ``arp-sha MAC[/MASK]``, ``arp-tha MAC[/MASK]``
+     - ``arp_op``, ``arp_sip``, ``arp_tip``, ``arp_sha``, ``arp_tha``
+     - ``arp`` and ``rarp``
+   * - ``cfm-mdl LEVEL``, ``cfm-op OPCODE``
+     - ``cfm mdl``, ``cfm op``
+     - ``cfm``
+   * - ``enc-key-id``, ``enc-src-ip``, ``enc-dst-ip``, ``enc-dst-port``,
+       ``enc-tos``, ``enc-ttl``, ``enc-flags``
+     - ``enc_key_id``, ``enc_src_ip``, ``enc_dst_ip``, ``enc_dst_port``,
+       ``enc_tos``, ``enc_ttl``, ``enc_flags``
+     - tunnel metadata of decapsulated packets
+   * - ``geneve-opts``, ``vxlan-opts``, ``erspan-opts``, ``gtp-opts``,
+       ``pfcp-opts``
+     - same names with ``_``
+     - same syntax as tc, one kind per entry
+   * - ``ct-state +trk+est...``, ``ct-zone``, ``ct-mark``, ``ct-label``
+     - ``ct_state``, ``ct_zone``, ``ct_mark``, ``ct_label``
+     - ``+FLAG`` needs ``+trk``; ``ct-label`` takes 32 hex digits
+   * - ``indev IFNAME``, ``l2-miss 0|1``
+     - ``indev``, ``l2_miss``
+     -
+
+``log``, ``log-input`` and ``time-range`` are not supported.
+
+.. code-block:: frr
+
+   ip access-list extended VOICE
+    10 remark SIP and RTP from the phones, not from the lab
+    20 deny ip 10.9.0.0 0.0.255.255 any
+    30 permit udp 10.1.0.0 0.0.255.255 any range 16384 32767
+    40 permit tcp any any eq 5060 established
+    50 permit ip any any vlan-id 20 vlan-prio 5
+   exit
+   !
+   ip access-list extended L2
+    10 permit arp arp-op request
+    20 permit mpls lse depth 1 label 100 lse depth 2 tc 5
+    30 permit ipv6 2001:db8::/32 any dscp ef hop-limit gt 1
+   exit
+   !
+   class-map match-any VOICE
+    match access-group name VOICE
+   exit
+
+A flower filter matches one value (under a mask) or one range per key, so
+some entries become several filters, shown with the part they add in
+braces by :clicmd:`show class-map interface IFNAME [json]`:
+
+- ``neq``, ``lt`` and ``gt`` on ports become one or two port ranges,
+- ``ttl``/``hop-limit`` other than ``eq`` becomes masked TTL values,
+- ``established`` becomes one filter for ACK and one for RST,
+- in a ``match-all`` class-map with ``match ip dscp``, every ``permit``
+  entry is repeated for each DSCP value. Non IP entries never match then.
+
+An entry needing more than 32 filters prevents the policy from being
+installed; ``show qos interface`` gives the reason.
+
+Interface access control
+------------------------
+
+.. clicmd:: ip access-group NAME <in|out>
+
+   Filter the traffic received (``in``) or sent (``out``) on the interface
+   with the extended access-list ``NAME``. One access-list per direction;
+   configuring another one replaces it.
+
+   The entries are evaluated in sequence order and the first matching entry
+   decides: ``permit`` accepts the packet, which continues to be processed
+   normally (outgoing packets still go through the service-policy), ``deny``
+   drops it. As with a Cisco IPv4 ``ip access-group`` and IPv6
+   ``ipv6 traffic-filter``, the list ends with an implicit deny of the IP
+   families it has entries for:
+
+   - an access-list with IPv4 entries drops the IPv4 packets no entry
+     permits, one with IPv6 entries the IPv6 packets;
+   - traffic of a family the list does not mention, and non IP traffic (ARP,
+     MPLS, ...), is accepted unless an entry denies it. Add
+     ``deny ethertype any`` at the end to drop everything not permitted.
+
+   An access-list that is not configured, or has no permit or deny entries,
+   accepts everything. Changes of the access-list take effect immediately.
+
+   .. code-block:: frr
+
+      ip access-list extended EDGE-IN
+       10 deny ip 10.0.0.0 0.255.255.255 any
+       20 permit tcp any any eq 22
+       30 permit tcp any eq www any established
+       40 permit icmp any any echo
+       50 permit arp
+      exit
+      !
+      ip access-list extended EDGE-OUT
+       10 deny ipv6 2001:db8:bad::/48 any
+       20 permit ipv6 any any
+      exit
+      !
+      interface eth0
+       ip access-group EDGE-IN in
+       ip access-group EDGE-OUT out
+      exit
+
+   EDGE-IN accepts SSH, replies from web servers, pings and ARP, drops
+   other IPv4 and leaves IPv6 alone; EDGE-OUT only filters IPv6.
+
+   The access-lists are installed as tc flower filters with gact ``pass``
+   and ``drop`` actions on the ingress and egress hooks of a ``clsact``
+   qdisc, which zebra creates when needed. The kernel needs ``cls_flower``
+   and ``act_gact``. How zebra keeps the filtering safe:
+
+   - The rules are in chain ``0xbee0001`` or ``0xbee0002``; a filter in
+     chain 0 (preference 1, handle ``0xbeef``) jumps to the active one. A
+     new version of the access-list is written to the other chain, the jump
+     is switched over only once the kernel accepted every filter, and the
+     old chain is emptied only once the kernel confirmed the switch, so
+     packets always see either the complete old or the complete new rules.
+   - If the kernel refuses a filter, or the access-list cannot be turned
+     into filters (e.g. an entry needing more than 32), the previous version
+     stays in force; :clicmd:`show ip access-group [interface IFNAME] [json]`
+     says why and lists the refused version.
+   - When zebra starts, it takes over the filters a previous run left: they
+     stay in force until the configured access-list replaces them. They are
+     removed from interfaces that have no access-group (any more) only 60
+     seconds after startup, when the configuration has arrived. If zebra
+     cannot tell which chain they are in, it keeps them and says so.
+   - When zebra stops, the filters stay in the kernel: the interfaces remain
+     protected. Remove the access-groups first to stop filtering.
+   - If the ``clsact`` qdisc is deleted by someone else, zebra installs the
+     access-groups again. An interface with an ``ingress`` qdisc cannot have
+     access-groups; zebra reports it instead of installing them.
+
+   Zebra takes over the filter hooks of the interface: after the jump of
+   the chain 0 filter the evaluation ends in the access-list's chain (a
+   packet no entry matched is accepted), so filters of other tools at a
+   larger preference on the same hook are not evaluated any more.
+
+.. clicmd:: show ip access-group [interface IFNAME] [json]
+
+   Show the access-groups of all interfaces or of one: the access-list of
+   each direction, whether it is installed (or why not), and its filters in
+   evaluation order with the number of packets and bytes each one matched:
+
+   .. code-block:: frr
+
+      Interface eth0
+        Inbound access-list EDGE-IN: installed
+          clsact ingress hook, chain 0xbee0001, 7 filters, in evaluation order:
+            Seq    Pref Action  Proto   Match                                        Packets    Bytes
+            10     1    deny    ipv4    ip 10.0.0.0 0.255.255.255 any                12         768
+            20     2    permit  ipv4    tcp any any eq 22                            1520       98400
+            30     3    permit  ipv4    tcp any eq 80 any established {tcp-flags 0x10/0x10} 8800 11264000
+            30     4    permit  ipv4    tcp any eq 80 any established {tcp-flags 0x4/0x4} 3 120
+            40     5    permit  ipv4    icmp any any echo                            4          336
+            50     6    permit  arp     arp                                          20         560
+            -      7    deny    ipv4    implicit deny ip                             130        9100
+        Outbound access-list EDGE-OUT: installed
+          ...
+
+   ``missing`` instead of counters means the filter is not in the kernel:
+   the access-list is not enforced. When the kernel refused a version of the
+   access-list, its filters are listed below the active ones, the refused
+   filter marked ``refused``. The ``json`` output has the same information
+   (``installed``, ``state``, ``reason``, ``filters`` with ``packets`` and
+   ``bytes``, and ``refused``).
+
+Policy-maps
+-----------
+
+.. clicmd:: policy-map NAME [hfsc|htb]
+
+   Create a policy-map and enter its configuration node. A policy-map is an
+   HTB policy-map unless created with ``hfsc``, see :ref:`zebra-qos-hfsc`.
+   Without the keyword an existing policy-map keeps its type. The type of a
+   policy-map can only be changed while its classes have no settings of the
+   other type.
+
+.. clicmd:: class NAME
+
+   Add the class-map ``NAME`` (or ``class-default``) to the policy-map and
+   enter the class configuration node. Classes are evaluated in the order
+   they are added. ``class-default`` always comes last and receives all
+   traffic not matched by another class; it is created implicitly (sharing
+   the unallocated bandwidth) when not configured.
+
+.. clicmd:: bandwidth <percent (1-100)|RATE>
+
+   HTB only. Guaranteed rate of the class (HTB ``rate``). A percentage refers to the
+   rate of the parent, i.e. the interface QoS bandwidth for a top level
+   policy or the guaranteed rate of the parent class for a child policy.
+   Classes without a bandwidth equally share whatever the other classes of
+   the same policy-map leave unallocated.
+
+.. clicmd:: max-bandwidth <percent (1-100)|RATE>
+
+   HTB only. Ceiling of the class (HTB ``ceil``), the most it may use when borrowing
+   unused bandwidth. A percentage refers to the interface QoS bandwidth.
+   Defaults to the interface QoS bandwidth.
+
+.. clicmd:: priority (0-7)
+
+   HTB only. HTB priority of the class, 0 is the highest. Classes with a higher
+   priority are offered excess bandwidth first and see lower latency.
+   Classes without a priority use 7.
+
+.. clicmd:: queue-limit (1-4294967295) [packets]
+
+   Queue length of the class, implemented as a ``pfifo`` below the leaf
+   class. Without it the kernel default queue (``txqueuelen``) is used.
+   Ignored for classes with a child service-policy.
+
+.. clicmd:: service-policy NAME
+
+   Apply the policy-map ``NAME`` as a child policy to the traffic of this
+   class (hierarchical QoS). The class becomes an inner class and the
+   classes of the child policy its children. Up to 7 levels are supported,
+   loops are ignored. The child policy-map must be of the same type (HTB or
+   HFSC) as the parent, otherwise the service-policy is not installed and
+   ``show qos interface`` says why.
+
+.. _zebra-qos-hfsc:
+
+HFSC policy-maps
+^^^^^^^^^^^^^^^^
+
+``policy-map NAME hfsc`` creates a policy-map implemented with the
+Hierarchical Fair Service Curve (``hfsc``) queueing discipline. Instead of
+rates and priorities, its classes are given *service curves*, which can
+decouple delay from bandwidth: a class can be guaranteed a low delay
+without being given a large share of the link.
+
+.. code-block:: frr
+
+   policy-map HPARENT hfsc
+    class VOICE
+     rt m1 4mbps d 10ms m2 2mbps
+     ls m2 percent 20
+     queue-limit 64 packets
+    exit
+    class WEB
+     sc m2 percent 40
+     ul m2 percent 75
+     service-policy HCHILD
+    exit
+    class class-default
+     ls m2 percent 30
+    exit
+   exit
+
+.. clicmd:: rt [m1 <percent (1-100)|RATE> d DELAY] m2 <percent (1-100)|RATE>
+
+   Real-time service curve: the class is guaranteed rate ``m1`` for the
+   first ``DELAY`` of a backlog period, ``m2`` afterwards, independent of
+   link-sharing. With ``m1`` above ``m2`` a burst is sent faster than the
+   long term rate, which bounds its delay. Without ``m1`` and ``d`` the
+   curve is linear. ``DELAY`` takes a ``us``, ``ms`` (default) or ``s``
+   suffix. Only leaf classes are scheduled with real-time curves.
+
+.. clicmd:: ls [m1 <percent (1-100)|RATE> d DELAY] m2 <percent (1-100)|RATE>
+
+   Link-share service curve: how the bandwidth not used by real-time
+   traffic is shared between sibling classes, in proportion to their
+   link-share curves.
+
+.. clicmd:: sc [m1 <percent (1-100)|RATE> d DELAY] m2 <percent (1-100)|RATE>
+
+   Sets the real-time and the link-share curve at once. ``rt`` and ``ls``,
+   when configured, take precedence over it.
+
+.. clicmd:: ul [m1 <percent (1-100)|RATE> d DELAY] m2 <percent (1-100)|RATE>
+
+   Upper-limit service curve: the most link-sharing gives the class. It
+   only applies together with a link-share curve.
+
+In HFSC policy-maps all percentages refer to the interface QoS bandwidth.
+A class without a link-share curve (and without ``sc``) is given one with
+an equal share of what its siblings leave of the parent's link-share rate
+when it has no real-time curve, has a child policy or has an upper limit;
+a leaf class with only a real-time curve is not part of link-sharing and
+cannot borrow. The root class has a link-share and an upper-limit curve
+of the interface QoS bandwidth. Rates are limited to 34 Gbit/s by the
+kernel interface.
+
+``bandwidth``, ``max-bandwidth`` and ``priority`` cannot be used in an
+HFSC policy-map, and the service curves cannot be used in an HTB one.
+``queue-limit`` and ``service-policy`` work for both.
+
+When the interface QoS bandwidth or the values of the curves change, the
+HFSC classes are updated in place. Adding or removing a curve of a class
+re-installs the hierarchy, as the kernel cannot remove a curve from an
+existing class.
+
+Interface commands
+------------------
+
+.. clicmd:: qos bandwidth RATE
+
+   Bandwidth available to the output service-policy, used as the rate and
+   ceiling of the HTB root class and as the reference for percentages. When
+   not configured, the interface ``bandwidth`` or the link speed is used.
+
+.. clicmd:: qos bandwidth detected <ospf|nhrp> [<ospf|nhrp>] [percent (1-100)] [hysteresis <(1-50)|{increase (0-50)|decrease (0-50)}>] [default RATE]
+
+   Take the QoS bandwidth from the bandwidth ospfd and/or nhrpd measured
+   towards their neighbors on this interface (see ``show zebra
+   detected-bandwidth``). The daemons are tried in the order given: the
+   first one that has a measurement is used, and when it has none, e.g.
+   because it lost its neighbors, was not configured to measure or is not
+   running, the next one is. When no daemon has a measurement, ``RATE``
+   is used, or without ``default`` the interface ``bandwidth`` or the link
+   speed.
+
+   The outbound bandwidth is used (the one-way measurement, or the round
+   trip one when no one-way value is available). Measurements towards
+   several next hops are combined according to ``detected-bandwidth
+   aggregate``, and several instances of a daemon by taking the highest.
+   Whenever the selected value changes, the HTB classes are updated in
+   place, so a new measurement does not disturb traffic.
+
+   ``percent`` shapes to that share of the detected bandwidth (100 by
+   default). Shaping a little below the measured bandwidth, e.g. 90 to 95
+   percent, keeps the queue in this router, where the service-policy
+   decides which traffic waits, rather than in the network. It does not
+   apply to the ``default`` rate, which is used as given.
+
+   ``hysteresis`` keeps the bandwidth in use while the detected bandwidth
+   of the same daemon differs from it by less than that percentage (0, i.e.
+   every change is applied, by default), so the classes are not rewritten
+   for every small variation between measurements. The comparison is with
+   the bandwidth in use rather than the previous measurement, so a slow
+   drift is still followed once it adds up to the threshold. A change to
+   another daemon or to the default applies at once, as does a
+   configuration change. A value of 5 to 10 suits most links.
+
+   ``hysteresis increase N decrease M`` sets separate thresholds for the
+   two directions; ``hysteresis N`` sets both to ``N``, and a direction
+   that is not given applies every change (0). A small decrease threshold
+   with a larger increase threshold follows a drop in the available
+   bandwidth quickly, before the queue builds in the network, while only
+   raising the rate for a clear and lasting gain. For example ``hysteresis
+   increase 20 decrease 5`` keeps the bandwidth in use until a measurement
+   is at least 20 percent above or 5 percent below it.
+
+   This command and ``qos bandwidth RATE`` replace each other.
+
+   .. code-block:: frr
+
+      interface gre1
+       qos bandwidth detected nhrp ospf percent 95 hysteresis increase 10 decrease 3 default 10mbps
+       service-policy output WAN
+      exit
+
+   ``show qos interface`` shows the bandwidth in use and where it came
+   from, the measurement behind it and whether a change is being held back
+   by the hysteresis, and the value of every configured daemon.
+
+.. clicmd:: service-policy [output] NAME
+
+   Apply the policy-map ``NAME`` to traffic leaving the interface.
+
+When a policy-map, class-map or access-list (standard or extended) used by
+an interface changes, the HTB qdisc of the interface is deleted and installed
+again. When only rates, ceilings or priorities change, e.g. after ``qos
+bandwidth`` was modified, the existing HTB classes are updated in place
+without disturbing traffic.
+
+.. clicmd:: show qos interface [IFNAME] [json]
+
+   Show the QoS bandwidth, service-policy and the classes installed on the
+   interface (rate, ceiling and priority for HTB; the ``rt``, ``ls`` and
+   ``ul`` curves as ``m2`` or ``m1/d/m2`` for HFSC), followed by the
+   statistics of every class read from the kernel. A warning is printed
+   when classes zebra installed are missing from the kernel, e.g. because
+   the kernel lacks ``sch_hfsc``.
+
+   Rates are shown with two decimals at the largest SI prefix that keeps
+   the value below 1000, from ``bps`` to ``Tbps`` (``512.00bps``,
+   ``15.07Mbps``, ``1.00Gbps``). The JSON output gives every rate as a
+   plain number of bits per second.
+
+   Statistics columns:
+
+   ``Current`` / ``Pps``
+      Current rate of the class. Zebra creates its classes with a kernel
+      rate estimator (1 second interval, averaged over about 4 seconds), so
+      the value follows changes in the traffic with a few seconds of delay.
+
+   ``%Rate``
+      Current rate as a percentage of the guaranteed rate (``bandwidth``;
+      for HFSC the real-time ``m2``, else the link-share ``m2``).
+      Above 100% the class is borrowing bandwidth other classes do not use.
+
+   ``%Ceil``
+      Current rate as a percentage of the ceiling (``max-bandwidth``; for
+      HFSC the upper-limit ``m2``, else the interface QoS bandwidth). A
+      class close to 100% is being shaped.
+
+   ``Packets`` / ``Bytes`` / ``Drops`` / ``Backlog``
+      Counters since the classes were installed, and the bytes and packets
+      currently queued in the class.
+
+   .. code-block:: frr
+
+      Class      Current      Pps       %Rate  %Ceil  Packets      Bytes          Drops     Backlog     Name
+      beef:1     10.73Mbps    930       54%    54%    6558         9455236        0         0b/0p       PARENT
+      beef:2     0bps         0         0%     0%     0            0              0         0b/0p       PARENT/VOICE
+      beef:7     10.73Mbps    930       537%   72%    6558         9455236        0         102424b/72p PARENT/class-default
+
+   Counters restart from zero when the hierarchy is re-installed (policy-map,
+   class-map or access-list changes), but not when only rates change. The
+   ``json`` output carries the same information per class (``currentRate``,
+   ``currentPps``, ``rateUtilization``, ``ceilUtilization``, ``bytes``,
+   ``packets``, ``drops``, ``overlimits``, ``backlogBytes``,
+   ``backlogPackets``).
+
+   Zebra owned qdiscs use the handle ``beef:``, so the kernel state can also
+   be inspected with ``tc -s class show dev IFNAME`` and
+   ``tc filter show dev IFNAME``.
+
+.. clicmd:: show class-map interface IFNAME [json]
+
+   Show, for every class of the service-policy applied to the interface
+   (including the classes of child policies and the ``class-default``
+   classes), the class-map and its match type, the HTB class and its
+   statistics, and the tc flower filters generated for the class-map, in the
+   order the kernel evaluates them:
+
+   .. code-block:: frr
+
+      Interface r1-eth0, service-policy output PARENT
+
+        Class-map VOICE (match-any)
+          Policy-map PARENT, HTB class beef:2, parent beef:1
+          Class: 1250 packets, 312500 bytes, 0 drops, 0 overlimits, current 1.20Mbps
+          Filters attached to beef:, in evaluation order:
+            Chain Pref Proto   Match                Action        Packets    Bytes        Origin
+            0     1    ipv4    src 10.1.1.0/24      goto chain 1  15         3600         access-list VOICE seq 5 deny
+            0     2    ipv4    src 10.0.0.0/8       classify      1210       302500       access-list VOICE seq 10 permit
+            0     3    ipv6    src 2001:db8::/32    classify      0          0            ipv6 access-list VOICE seq 5 permit
+            0     4    all     any                  goto chain 1  40         10000        no match: next statement
+            1     1    ipv4    dscp ef              classify      40         10000        match ip dscp ef
+            1     2    ipv6    dscp ef              classify      0          0            match ip dscp ef
+            1     3    all     any                  goto chain 2  0          0            no match: next statement
+
+   ``Chain`` / ``Pref``
+      Position of the filter: the kernel starts with chain 0 and evaluates
+      the filters of a chain by increasing preference.
+
+   ``Action``
+      ``classify`` puts matching packets into the class. ``goto chain N``
+      continues the evaluation in chain N: it implements access-list
+      ``deny`` entries and the move from one match statement to the next.
+
+   ``Packets`` / ``Bytes``
+      Packets that matched the filter. ``missing`` means the filter is not
+      in the kernel (its installation failed, e.g. because the kernel lacks
+      ``cls_flower`` or ``act_gact``); a warning is printed below the
+      output in that case.
+
+   ``Proto``
+      The filter protocol: the ethertype, or the VLAN TPID (``802.1Q``,
+      ``802.1ad``) for entries matching VLAN tags.
+
+   ``Match``
+      The keys of the filter. For extended access-lists this is the entry,
+      followed in braces by what the filter adds when the entry was
+      expanded into several filters.
+
+   ``Origin``
+      The access-list entry or match statement the filter was generated
+      from.
+
+   Filter counters start when the hierarchy is installed. Classifying
+   filters carry a ``gact pass`` action, which does not change the result
+   but gives them counters.
+.. _zebra-nat:
+
+Stateful NAT
+============
+
+On Linux, zebra can perform stateful IPv4 network address and port
+translation (NAPT, sometimes called "masquerading") between private-facing
+*inside* interfaces and a public-facing *outside* interface. Traffic received
+on an inside interface and routed out of an outside interface in the same VRF
+leaves with the outside interface's primary IPv4 address as its source;
+replies are translated back before they are routed to the inside host.
+
+The translation is done entirely in the kernel with traffic control: zebra
+attaches a ``clsact`` qdisc to every outside interface and installs
+``flower`` filters whose actions are connection tracking (``act_ct``). No
+iptables or nftables rules are used, and the translations are ordinary
+conntrack entries, which the show commands below read back from the kernel.
+
+.. clicmd:: ip nat inside
+
+   Mark the interface as private-facing. Packets received on it are
+   translated when they are forwarded out of an outside interface of the same
+   VRF.
+
+.. clicmd:: ip nat outside
+
+   Mark the interface as public-facing. The interface's primary IPv4 address
+   is used as the translated source address; if the address changes, the
+   filters are updated and translations to the old address are removed. The
+   outside interface is only programmed once it exists and has an IPv4
+   address.
+
+.. code-block:: frr
+
+   interface eth0
+    ip nat outside
+   exit
+   !
+   interface eth1
+    ip nat inside
+   exit
+   !
+   interface eth2
+    ip nat inside
+   exit
+
+Each outside interface uses its own conntrack zone, 32768 plus the interface
+index (modulo 32768), so translations survive a restart of zebra. On each
+outside interface zebra installs the following filters (all with protocol
+``ip``, ``skip_hw``, and with priorities and a chain number of its own,
+0xbee0-0xbee2):
+
+* egress, one filter per inside interface: ``indev <inside>``, action
+  ``ct zone Z nat`` and continue in a second chain, where new connections are
+  committed with ``ct commit zone Z nat src addr <outside address>`` and
+  packets conntrack considers invalid are dropped, so that untranslated
+  inside addresses do not leak;
+* egress: ``src_ip <outside address>``, action ``ct commit zone Z``. The
+  router's own connections are tracked in the zone so that port translation
+  never picks a port the router itself is using;
+* ingress: ``dst_ip <outside address>``, action ``ct zone Z nat``, which
+  translates replies back to the inside host before the routing decision.
+
+The ``clsact`` qdisc is shared with other users of tc and is not removed when
+NAT is unconfigured; only zebra's own filters are. Filters other applications
+install at a lower priority value run first and can bypass translation. The
+filters are left in place when zebra stops, so that forwarding continues
+across a restart; at start-up zebra removes any filters a previous run left
+behind and installs those still configured.
+
+Only traffic leaving the outside interface is translated, so connections
+opened from the outside towards (routable) inside addresses are not
+supported: their replies are translated as well. Connections from the outside
+reach inside hosts only through static translations (see below).
+
+The kernel needs ``CONFIG_NET_CLS_FLOWER``, ``CONFIG_NET_ACT_CT``,
+``CONFIG_NET_ACT_GACT`` and ``CONFIG_NF_NAT`` (Linux 5.12 or later is
+recommended for the conntrack state matches used). Per-translation packet and
+byte counters are only reported when ``net.netfilter.nf_conntrack_acct`` is
+enabled.
+
+.. clicmd:: show ip nat translations [vrf <NAME|all>] [verbose] [json]
+
+   Show the current translations, read from the kernel conntrack table, in
+   the usual *inside global*, *inside local*, *outside local*, *outside
+   global* layout. For ICMP the port column holds the echo identifier.
+   ``verbose`` adds the outside interface, conntrack zone and id, remaining
+   timeout, TCP state, flags and counters. Established connections that
+   ``act_ct`` moved to its software flow table are flagged ``offloaded`` and
+   have no conntrack timeout.
+
+   ::
+
+      Pro   Inside global           Inside local            Outside local           Outside global
+      tcp   203.0.113.1:49732       10.0.1.2:49732          203.0.113.2:8080        203.0.113.2:8080
+      udp   203.0.113.1:42907       10.0.1.2:42907          203.0.113.2:5353        203.0.113.2:5353
+      icmp  203.0.113.1:4420        10.0.1.2:4420           203.0.113.2:4420        203.0.113.2:4420
+      Total number of translations: 3
+
+   Static translations are listed first, with ``---`` for the outside
+   columns; connections opened from the outside through them are flagged
+   ``inbound`` (``"inbound": true`` in JSON).
+
+.. clicmd:: show ip nat statistics [vrf <NAME|all>] [json]
+
+   Show the NAT interfaces with their translation address, conntrack zone,
+   number of translations and the state of their tc objects, the static
+   translations with their state (or the reason they are inactive), followed
+   by the kernel's conntrack statistics (summed over all CPUs).
+
+.. clicmd:: clear ip nat translation [vrf <NAME|all>] *
+
+   Delete every translation (conntrack entry in the NAT zones). Static
+   translations stay configured; only their current connections are removed.
+
+Static translations
+-------------------
+
+Static translations make inside hosts reachable from the outside. They are
+configured globally (or with the ``vrf`` option, or inside a ``vrf`` block)
+and apply to the outside interfaces of that VRF.
+
+.. clicmd:: ip nat inside source static <tcp|udp> A.B.C.D (1-65535) <interface IFNAME|A.B.C.D> (1-65535) [vrf NAME]
+
+   Port forwarding: new connections to the global address and port are
+   translated to the inside local address and port. With ``interface`` the
+   global address is the primary address of that NAT outside interface and
+   follows its changes; otherwise the global address must be configured on a
+   NAT outside interface of the VRF (for instance as a secondary address), so
+   that the router answers ARP for it.
+
+.. clicmd:: ip nat inside source static A.B.C.D A.B.C.D [vrf NAME]
+
+   One-to-one translation: all connections to the global address are
+   translated to the inside local address, and connections the inside host
+   opens leave with the global address instead of the outside interface's
+   address. The global address must be configured on a NAT outside interface
+   and is owned entirely by this translation.
+
+.. code-block:: frr
+
+   ip nat inside source static tcp 10.0.1.10 80 interface eth0 8080
+   ip nat inside source static udp 10.0.1.20 51820 203.0.113.5 51820
+   ip nat inside source static 10.0.1.30 203.0.113.6
+   !
+   vrf CUST-A
+    ip nat inside source static tcp 10.0.1.10 22 interface eth3 2222
+   exit-vrf
+
+A global address and port can only be used by one translation, and a
+one-to-one translation cannot share its global address with port forwards.
+The CLI refuses to forward a TCP or UDP port that a service on the router is
+listening on (on all addresses, or on the global address), since that
+service would no longer be reachable from the outside; a service started
+afterwards is reported as a warning by ``show ip nat statistics``. Only the
+default VRF's sockets are checked.
+
+The inside local host must be reached through an ``ip nat inside``
+interface: replies are translated back by the inside interface filters.
+
+Static translations are implemented with a second ingress chain on the
+outside interface: the ingress filters for the outside address (and for every
+other global address) continue in it, where new connections matching a
+translation are committed with ``ct commit zone Z nat dst addr <local> port
+<local port>``. One-to-one translations add an egress filter that commits new
+connections from the local address with ``nat src addr <global>``.
+
+Limitations:
+
+* Hairpinning is not supported: an inside host connecting to a global
+  address and port does not cross the outside interface, so its traffic is
+  delivered to the router itself rather than to the forwarded host.
+* Traffic the router itself sends to a global address is not forwarded
+  either, for the same reason.
+* Protocols that need connection tracking helpers (FTP, SIP, PPTP, ...) are
+  not handled.
 
 .. _administrative-distance:
 
@@ -1762,6 +3092,19 @@ zebra Terminal Mode Commands
    total may not be exactly what is shown in the equivalent `ip route show`
    command to see the state of the linux kernel.
 
+.. clicmd:: show zebra detected-bandwidth [interface IFNAME] [json]
+
+   Show the bandwidth detected by protocol daemons, per interface and
+   reporting daemon: the interface value according to ``detected-bandwidth
+   aggregate`` and, per next hop, the round-trip, outbound and inbound
+   values with their source (``one-way`` or ``round-trip``) and age.
+   Daemons also report the packet loss they measured per direction,
+   shown per next hop (``rttLossPpm``, ``outLossPpm``, ``inLossPpm`` in
+   parts per million), and whether they already reduced the rates for
+   that loss (``lossAdjusted``, see ``ip ospf packet-pair loss``).
+   ``show interface`` includes a per-daemon summary
+   (``detectedBandwidth`` in JSON).
+
 .. clicmd:: show interface [NAME] [{vrf VRF|brief}] [json]
 
 .. clicmd:: show interface [NAME] [{vrf all|brief}] [json]
@@ -2018,6 +3361,10 @@ Debugging
 .. clicmd:: debug zebra pseudowires
 
    Pseudowire events.
+
+.. clicmd:: debug zebra dhcp
+
+   Debug the zebra DHCP client (state changes and messages sent/received).
 
 .. clicmd:: debug zebra packet [<recv|send>] [detail]
 

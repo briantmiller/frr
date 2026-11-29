@@ -984,6 +984,255 @@ a BFD profile to these sessions.
    optional IPv4 address is specified, the prefix suppression will apply
    to the OSPF interface associated with the specified interface address.
 
+.. clicmd:: ip ospf packet-pair [{interval (1-3600)|probes (2-64)|dscp (0-63)}]
+
+   Periodically estimate the speed of the link to each OSPF neighbor on
+   this interface using packet pairs. Every ``interval`` seconds
+   (default 60) ``probes`` pairs (default 10) of back-to-back,
+   MTU-sized ICMP echo requests are sent to every neighbor in state
+   2-Way or better, marked with the given ``dscp`` value (default 0).
+   The neighbor's IP stack echoes them back; no configuration is needed
+   on the neighbor beyond answering ICMP echo requests.
+
+   From the replies ospfd derives the round trip time (min/avg/max, from
+   the first packet of each pair), jitter (mean absolute difference
+   between consecutive RTTs), the inter-packet delay (dispersion) of the
+   two replies, and the estimated bottleneck speed of the round-trip
+   path, computed as ``probe_bits / dispersion`` and reported as the
+   median over the pairs of a sample plus a value smoothed across
+   samples (see ``ip ospf packet-pair smoothing``). Results are shown by
+   ``show ip ospf neighbor detail [json]``.
+
+   ``show ip ospf neighbor detail`` also shows how much bandwidth the measurement itself uses
+   with each peer ("Measurement traffic", ``probeLoad`` in JSON). This is
+   an IP-level average over the probing interval of the latest sample,
+   for pairs and trains alike. Outgoing (``outBps``) counts this router's
+   probes, its echo replies to the peer's probes and its reports. Incoming
+   (``inBps``) counts the replies to its probes, the peer's probes and the
+   peer's reports. JSON also gives each part in bits per second.
+   Link-layer headers and tunnel encapsulation are not included.
+
+   On Linux the probes are sent on an ``AF_PACKET`` socket with
+   ``PACKET_QDISC_BYPASS`` set, so they skip the egress queueing
+   discipline of the local interface (shapers, policers, fq_codel and
+   the like) and go straight to the driver. The estimate therefore
+   reflects the link itself rather than a QoS policy configured on it,
+   and can be used to size such a policy. Bypassed probes also skip
+   netfilter output hooks and are not seen by packet captures on the
+   sending interface. QoS applied elsewhere on the path, including the
+   neighbor's egress for the replies and ingress policing on this
+   router, still affects the measurement.
+
+   The bypass path needs the neighbor's MAC address from the ARP cache.
+   When it is not resolved, the interface is not Ethernet, or the
+   kernel lacks the option, the probes go through the IP stack instead
+   (and through the local qdisc). The transmit path and the reason for
+   a fallback are shown in ``show ip ospf interface`` and per neighbor
+   in ``show ip ospf neighbor detail`` (``txQdiscBypass`` and
+   ``txQdiscBypassReason`` in JSON).
+
+   The round-trip estimate is limited by the slower of the two
+   directions. When the neighbor also runs packet-pair (probing, or as a
+   responder, see below), each direction is measured separately: the
+   neighbor times the arrival of this router's probe pairs, computes the
+   one-way speed and one-way jitter (the variation of the one-way delay;
+   clock offset between the routers cancels out), and reports them back
+   in a small ICMP echo reply carrying this router's probe identifier.
+   ``show ip ospf neighbor detail`` then shows an *outbound* speed
+   (reported by the neighbor) and an *inbound* speed (measured locally
+   from the neighbor's probes), which differ on asymmetric links. Probes
+   are only measured, and reports only sent, for OSPF neighbors on the
+   interface. Results from a neighbor that stops reporting or probing
+   expire after a few intervals.
+
+   The results are also reported to zebra, per neighbor, as detected
+   bandwidth towards that next hop (see ``detected-bandwidth aggregate``
+   and ``show zebra detected-bandwidth``).
+
+   Probes and reports carry a payload format version (currently 2; version 1 had no packet trains).
+   Messages of another version are ignored, so one-way results need both
+   routers to use the same version; round-trip results do not depend on
+   it. Ignored messages are counted in ``show ip ospf interface``
+   (``versionMismatches`` in JSON), and ``show ip ospf neighbor detail``
+   names the version a neighbor uses when it differs.
+
+   Options omitted from the command revert to their defaults. The
+   setting applies to the whole interface; loopback interfaces and
+   virtual links are not probed. Packet-pair estimates are sensitive to
+   receive interrupt coalescing and, for shapers that are still on the
+   path, to a token-bucket burst larger than two packets, so they are
+   most meaningful on links whose speed is set by serialization.
+
+   The two packets of a pair are handed to the kernel in one
+   ``sendmmsg()`` call, so they leave as close together as the sending
+   host allows. The highest speed that can be measured is one probe size
+   divided by that minimum spacing and the receiver's timestamp
+   precision. A 1500 byte probe needs 12 microseconds at 1 Gbit/s and
+   1.2 microseconds at 10 Gbit/s. On virtual interfaces (veth, bridges)
+   each packet is forwarded in software before the next one is sent,
+   which limits measurements to a few hundred Mbit/s. Larger probes
+   (a higher interface MTU) raise the limit.
+
+.. clicmd:: ip ospf packet-pair smoothing {weight (1-100)|step-threshold (0-1000)|step-samples (1-16)}
+
+   Smooth the per-sample speed estimates (outbound, inbound and round
+   trip) across samples. The smoothed value is what is shown as
+   "smoothed" and what is reported to zebra.
+
+   Each new sample enters a moving average with ``weight`` percent
+   (default 25; 100 uses the latest sample only). The average is taken
+   over the time per bit rather than over the speed, i.e. it is a weighted
+   harmonic mean, so a single sample that came out too fast (for example
+   because receive interrupt coalescing squeezed a pair together) moves it
+   much less than averaging speeds would.
+
+   A real change in link speed would only fade in slowly, so when
+   ``step-samples`` consecutive samples (default 2) all deviate from the
+   smoothed value by more than ``step-threshold`` percent (default 30) in
+   the same direction, it is reset to their mean. With the default
+   settings a speed change is followed within about two samples; with
+   ``step-threshold 0`` resets are disabled and a fourfold increase is
+   only about half way there after four samples. Resets are counted in
+   ``smoothingResets`` in the JSON output. Options omitted from the
+   command revert to their defaults.
+
+.. clicmd:: ip ospf packet-pair loss {adjust <none|delivery|tcp>|weight (1-100)|hold-samples (0-16)}
+
+   Packet loss does not bias the speed estimate: a pair either arrives
+   complete and is timed, or is left out of the sample. Loss only leaves
+   fewer pairs per sample. This command controls how loss is accounted
+   for in what is reported.
+
+   The fraction of probe packets lost is tracked per direction: round
+   trip (both directions together, from the replies), outbound (from the
+   neighbor's report) and inbound (measured from the neighbor's probes).
+   Each sample's loss enters a moving average with ``weight`` percent
+   (default 10), because a single sample of 20 packets only resolves 5%
+   steps. ``show ip ospf neighbor detail`` and ``show ip nhrp
+   packet-pair`` show the latest and smoothed loss and the totals
+   (``lossPct``, ``lossSmoothedPct``, ``packetsSentTotal``,
+   ``packetsLostTotal`` in JSON). The smoothed loss is also sent to
+   zebra.
+
+   With ``adjust``, the measured capacity is reduced for that loss
+   before it is reported to zebra (``effectiveSpeedKbps`` in JSON):
+
+   ``none`` (default)
+      Report the capacity as measured.
+
+   ``delivery``
+      Capacity times the fraction of packets delivered,
+      ``capacity * (1 - loss)``.
+
+   ``tcp``
+      The steady-state throughput of a single TCP flow at that loss and
+      the measured RTT (Mathis et al.: ``MSS / RTT * 1.22 / sqrt(loss)``,
+      with the MSS from the probe size), but never more than the
+      capacity. This reduces the value a lot on long paths and hardly at
+      all on short ones. Without an RTT (the inbound direction on a
+      responder) ``delivery`` is used.
+
+   With heavy loss a sample can end without a single complete pair.
+   The last smoothed estimate is kept, and reported, for up to
+   ``hold-samples`` consecutive such samples (default 3), and withdrawn
+   after that. ``samplesWithoutValidPairs`` in JSON shows the current
+   run. ``hold-samples 0`` withdraws the estimate as soon as one sample
+   has no valid pair. Options omitted from the command revert to their
+   defaults.
+
+.. clicmd:: ip ospf packet-pair train [{span (2-500)|count (1-16)|max-packets (8-1024)|head-skip (0-50)|estimate <median|fastest>}]
+
+   Measure with packet trains instead of packet pairs. Use this on links
+   that deliver traffic in scheduled frames instead of sending it at a
+   fixed bit rate, such as pLEO satellite (Starlink), cellular and DOCSIS.
+   On such links the two packets of a pair usually arrive in the same
+   frame, which reads as far too fast, or one frame time apart (1.33 ms
+   on Starlink), which reads as one packet per frame whatever the real
+   rate. Neither reflects the link.
+
+   Each sample sends ``count`` trains (default 3). The length of each
+   train is chosen from the current estimate so that it takes about
+   ``span`` milliseconds at the bottleneck (default 20, many frames
+   long). It is at least 8 and at most ``max-packets`` packets (default
+   512). The length only changes when the estimate moves by more than
+   25%, so that small errors in the estimate do not feed back into the
+   length.
+
+   A train's rate comes from a least-squares fit of the arrival times
+   against the order of arrival. On a link that delivers in frames, the
+   packets of the first frame arrive together. Timing from the first to
+   the last arrival would count them as delivered in no time, and read
+   several percent too fast. The fit also tolerates receive-side
+   batching such as interrupt coalescing. The first ``head-skip`` percent
+   of each train (default 0) is not timed, because some schedulers are
+   slow to give a new burst its full rate. Lost packets are not counted,
+   so loss can only lower the result.
+
+   Reordering does not affect the result, because arrivals are fitted
+   in the order they arrive, not by sequence number. The untimed head is
+   likewise the first ``head-skip`` percent of arrivals, and RTT and
+   one-way delay are taken from the first arrival of each train. The
+   share of packets that arrived after a higher-numbered packet of the
+   same train, and by how many positions (as RFC 4737 counts it), is
+   shown for the round trip and for the peer's probes (``reorderedPct``,
+   ``reorderMaxPositions``, ``packetsReorderedTotal``,
+   ``reorderedTotalPct``, ``reorderMaxPositionsEver`` in JSON). Starlink
+   delivers a large share of packets a few positions late, which matters
+   for IPsec replay windows and TCP running over the link.
+
+   The sample value is the median train. With ``estimate fastest`` it is
+   the fastest train instead. Cross traffic can only slow a train down,
+   so the fastest train is closest to the capacity, but where train rates
+   vary for other reasons, as on Starlink, it reads high. ``show ip ospf neighbor detail`` shows the train length and the span of the fastest
+   train (``trainLength``, ``trainSpanUsec`` in JSON).
+
+   Trains load the link for ``span`` milliseconds per train. The peer
+   echoes every probe, so round-trip trains also load the reverse path.
+   On a strongly asymmetric link the echoes of a long downlink train can
+   overflow the uplink queue. The one-way results, which need the peer
+   to run packet-pair too, are not affected by this. Packet-pair results
+   from a peer still on payload version 1 are ignored.
+
+.. clicmd:: ip ospf packet-pair schedule period (1000-3600000) offset (0-3600000) [guard (0-10000)]
+
+   Do not send probes within ``guard`` milliseconds (default 1000) of a
+   periodic boundary, or so late that they would still be in flight at
+   the next one. Boundaries fall every ``period`` milliseconds at
+   ``offset`` milliseconds into each period, counted on the system clock
+   (UTC) from the epoch, so the clock must be synchronized (NTP). Starlink
+   reallocates paths every 15 seconds at 12, 27, 42 and 57 seconds past
+   the minute (``period 15000 offset 12000``). Around those moments
+   latency spikes, loss clusters and the allocated rate changes.
+
+.. clicmd:: ip ospf packet-pair smoothing window (2-64) [percentile (1-100)]
+
+   Instead of the moving average, report the given percentile (default
+   50, the median) of the last ``window`` samples. Use this when the rate
+   legitimately changes every few seconds, as on Starlink, where the
+   moving average with step detection would keep resetting.
+   ``no ip ospf packet-pair smoothing`` also turns this off.
+
+.. clicmd:: ip ospf packet-pair profile satellite
+
+   Settings for pLEO satellite links such as Starlink, equivalent to::
+
+      ip ospf packet-pair train span 20 head-skip 10
+      ip ospf packet-pair schedule period 15000 offset 12000
+      ip ospf packet-pair smoothing window 20
+      ip ospf packet-pair loss adjust delivery
+
+   The individual settings are what is saved in the configuration, and
+   each can be changed afterwards. The ``no`` form removes all four.
+   Use a probing interval that leaves room for the schedule: with three
+   trains and a 1 second guard, at least 10 seconds.
+
+.. clicmd:: ip ospf packet-pair responder
+
+   Measure the packet-pair probes of neighbors on this interface and
+   report the one-way results back to them, without sending probes. Use
+   this on a router that should let its neighbors learn their outbound
+   speed but has no use for its own measurements.
+
 .. clicmd:: ip ospf neighbor-filter NAME [A.B.C.D]
 
    Configure an IP prefix-list to use to filter packets received from
@@ -1014,6 +1263,95 @@ a BFD profile to these sessions.
 
 
    Enable ospf on an interface and set associated area.
+
+.. _ospf-multi-topology:
+
+OSPF Multi-Topology Routing
+===========================
+
+*ospfd* supports Multi-Topology Routing (MTR) as defined in :rfc:`4915`.
+The formerly unused TOS fields of Router-LSAs, Summary-LSAs and
+AS-external-LSAs carry per topology (MT-ID) metrics. A separate route
+calculation (intra-area SPF, inter-area and AS external routes) is run for
+every topology (MT-ID 1-127) that is configured locally or advertised in the
+LSDB, and the routes of each topology are installed into a dedicated kernel
+routing table. MT-ID 0 is the default topology, i.e. normal OSPF routing,
+which is left unchanged.
+
+Routers that do not implement :rfc:`4915` ignore the MT-ID metrics, so MTR
+routers interoperate with them in the default topology. Until MTR is
+configured on a router (an ``ip ospf mt-id`` cost on one of its interfaces,
+``mtr copy-base-topology`` or ``mtr route-table-offset``), *ospfd* ignores
+the MT-ID metrics advertised by other routers as well.
+
+During the calculation for MT-ID *N* only links that advertise a metric for
+*N* are used (both directions of a link must be part of the topology);
+Network-LSAs are shared by all topologies. An Area Border Router includes
+the MT-ID metrics of its per topology routes in the Summary-LSAs it
+originates.
+
+.. clicmd:: ip ospf mt-id (1-127) cost (1-65535)
+
+   Interface command. Set the output cost of the interface for topology
+   MT-ID. The cost is advertised as an MT-ID metric for every link
+   describing the interface in the Router-LSA. An interface participates in
+   a topology only if it has a cost for it, unless ``mtr copy-base-topology``
+   is configured. As specified by :rfc:`4915`, MT-IDs are limited to 0-127
+   (AS-external-LSAs carry the MT-ID in 7 bits); MT-IDs 128-255 received in
+   LSAs are invalid and ignored. :rfc:`4915` further reserves MT-ID 1
+   (multicast), 2 (in-band management) and 3-31 (IANA assignment); 32-127
+   are for experimental or proprietary use.
+
+.. clicmd:: mtr copy-base-topology
+
+   When computing the routes of a topology, a link, Summary-LSA or
+   AS-external-LSA that does not carry a metric for that MT-ID uses its base
+   (TOS 0, default topology) metric instead of being excluded. This allows a
+   full topology to be built without every link declaring every MT-ID, and
+   lets routers that do not support MTR participate in every topology. Only
+   the MT-ID metrics that differ from the base topology need to be
+   configured.
+
+.. clicmd:: mtr route-table-offset (0-4294967168)
+
+   Set the number the MTR kernel routing tables start from: the routes of
+   MT-ID *N* are installed into table *offset + N*. For example with
+   ``mtr route-table-offset 255`` MT-ID 1 is installed into table 256. The
+   default offset is 0. Routes are never installed into tables 253
+   (default), 254 (main) and 255 (local); a warning is logged when an MT-ID
+   maps onto one of them. Changing the offset moves the installed routes.
+   The kernel tables can be selected with ``ip rule`` or VRF policies.
+
+.. clicmd:: show ip ospf [vrf NAME] mt-topology [(1-127)] [route] [json]
+
+   Show the topologies known to the router, the kernel table each one is
+   installed into and, with ``route``, the per topology routing table.
+
+The MT-ID costs of an interface are shown by :clicmd:`show ip ospf interface
+[INTERFACE] [json]`, and the MT-ID metrics of LSAs by :clicmd:`show ip ospf
+database`.
+
+Example: in the configuration below the link towards ``r2`` is expensive in
+topology 10 only, so topology 10 routes avoid it while the default topology
+still uses it. With ``mtr copy-base-topology`` all other links, including
+those of routers not supporting MTR, take part in topology 10 with their
+normal cost. Topology 10 routes are installed into kernel table 265.
+
+.. code-block:: frr
+
+   interface eth-r2
+    ip ospf mt-id 10 cost 100
+   !
+   router ospf
+    mtr copy-base-topology
+    mtr route-table-offset 255
+   !
+
+The following parts of :rfc:`4915` are not implemented: the
+DefaultExclusionCapability (excluding links from the default topology and
+the associated MT-bit handling in Hello and Database Description packets),
+MT-ID metrics in AS-external-LSAs originated by *ospfd* (received ones are
+used) and per topology area range aggregation and discard routes.
 
 OSPF route-map
 ==============
@@ -1088,6 +1426,38 @@ Redistribution
 
 
 .. clicmd:: distance ospf (intra-area|inter-area|external) (1-255)
+
+
+.. clicmd:: distance (1-255) A.B.C.D A.B.C.D [ACCESSLIST4_NAME]
+
+   Set the administrative distance for routes learned from a specific
+   neighbor. The first ``A.B.C.D`` is the router-id of the router that
+   originated the LSA a route is computed from: the router-LSA or network-LSA
+   originator for intra-area routes, the ABR for inter-area routes and the
+   ASBR for external (type-5 and type-7) routes.
+
+   The second ``A.B.C.D`` is a wildcard (inverse) mask applied to the
+   router-id. Use ``0.0.0.0`` to match one router-id exactly, or
+   ``255.255.255.255`` to match every router. The wildcard mask must be
+   contiguous.
+
+   If a standard access-list is given, only prefixes permitted by it receive
+   the distance. When the access-list does not permit a route (or does not
+   exist), the next less specific matching entry is tried, and if none
+   applies the route falls back to the global distance settings.
+
+   A matching per-neighbor distance takes precedence over
+   :clicmd:`distance ospf (intra-area|inter-area|external) (1-255)` and
+   :clicmd:`distance (1-255)`. Changing an entry, or the access-list it
+   references, triggers an SPF recalculation.
+
+   .. code-block:: frr
+
+      access-list FROM-R2 seq 5 permit 192.168.0.0/16
+      !
+      router ospf
+       distance 200 2.2.2.2 0.0.0.0 FROM-R2
+       distance 150 10.0.0.0 0.0.0.255
 
 
 

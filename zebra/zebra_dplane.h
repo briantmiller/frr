@@ -234,6 +234,22 @@ enum dplane_op_e {
 	/* EVPN-MH FDB (L2) nexthop update */
 	DPLANE_OP_NH_FDB_INSTALL,
 	DPLANE_OP_NH_FDB_DELETE,
+
+	/* Create/delete a kernel link (bridge, veth, vlan, gre, ...) from
+	 * zebra configuration, and set/clear an interface's master.
+	 */
+	DPLANE_OP_LINK_CREATE,
+	DPLANE_OP_LINK_DELETE,
+	DPLANE_OP_LINK_MASTER_SET,
+	/* Bridge port settings (vlan membership, isolation) of an interface */
+	DPLANE_OP_LINK_BRPORT_SET,
+	/* Bridge or bridge port settings (stp, multicast, flooding, ...) */
+	DPLANE_OP_LINK_OPTS_SET,
+	/* MTU of an interface */
+	DPLANE_OP_LINK_MTU_SET,
+	/* Stateful NAT: traffic control (clsact/flower/ct) objects */
+	DPLANE_OP_NAT_TC_INSTALL,
+	DPLANE_OP_NAT_TC_DELETE,
 };
 
 /* Operational status of Bridge Ports */
@@ -631,6 +647,26 @@ uint8_t dplane_ctx_tc_filter_get_dsfield(const struct zebra_dplane_ctx *ctx);
 uint8_t
 dplane_ctx_tc_filter_get_dsfield_mask(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_tc_filter_get_classid(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_filter_get_parent(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_filter_get_chain(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_filter_get_goto_chain(const struct zebra_dplane_ctx *ctx);
+const uint8_t *dplane_ctx_tc_filter_get_src_mask(const struct zebra_dplane_ctx *ctx);
+const uint8_t *dplane_ctx_tc_filter_get_dst_mask(const struct zebra_dplane_ctx *ctx);
+/* extra flower match keys as netlink attributes (TC_FLOWER_RAW_KEYS) */
+const uint8_t *dplane_ctx_tc_filter_get_raw(const struct zebra_dplane_ctx *ctx, uint16_t *len);
+uint32_t dplane_ctx_tc_qdisc_get_handle(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_qdisc_get_parent(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_qdisc_get_defcls(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_qdisc_get_limit(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_class_get_parent(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_class_get_prio(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_class_get_quantum(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_tc_class_get_mtu(const struct zebra_dplane_ctx *ctx);
+bool dplane_ctx_tc_class_get_rate_est(const struct zebra_dplane_ctx *ctx);
+struct tc_hfsc_curve;
+const struct tc_hfsc_curve *dplane_ctx_tc_class_get_hfsc_rsc(const struct zebra_dplane_ctx *ctx);
+const struct tc_hfsc_curve *dplane_ctx_tc_class_get_hfsc_fsc(const struct zebra_dplane_ctx *ctx);
+const struct tc_hfsc_curve *dplane_ctx_tc_class_get_hfsc_usc(const struct zebra_dplane_ctx *ctx);
 
 int dplane_ctx_tc_qdisc_notify_get_kind(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_tc_qdisc_notify_get_ifindex(const struct zebra_dplane_ctx *ctx);
@@ -1107,6 +1143,97 @@ enum zebra_dplane_result
 dplane_tc_filter_update(struct zebra_tc_filter *filter);
 
 /*
+ * Stateful NAT dataplane objects.
+ *
+ * Zebra's NAT support is expressed as a small set of traffic control
+ * objects attached to the "outside" interface: a clsact qdisc plus flower
+ * filters whose actions are conntrack (act_ct) or drop. Each object is
+ * programmed through its own dplane context so that every kernel request
+ * has its own result.
+ */
+enum dplane_nat_tc_obj {
+	DPLANE_NAT_TC_QDISC = 0, /* clsact qdisc */
+	DPLANE_NAT_TC_FILTER,	 /* flower filter */
+};
+
+enum dplane_nat_tc_action {
+	DPLANE_NAT_TC_ACT_NONE = 0,
+	DPLANE_NAT_TC_ACT_CT,	/* conntrack (optionally commit / nat) */
+	DPLANE_NAT_TC_ACT_DROP, /* drop the packet */
+};
+
+/* Match fields present in a NAT filter */
+#define DPLANE_NAT_TC_MATCH_INDEV    0x01
+#define DPLANE_NAT_TC_MATCH_SRC_IP   0x02
+#define DPLANE_NAT_TC_MATCH_DST_IP   0x04
+#define DPLANE_NAT_TC_MATCH_CT_STATE 0x08
+#define DPLANE_NAT_TC_MATCH_IP_PROTO 0x10
+#define DPLANE_NAT_TC_MATCH_DST_PORT 0x20 /* needs IP_PROTO tcp/udp */
+
+/* Conntrack state bits, used for both the state and the mask */
+#define DPLANE_NAT_CT_STATE_NEW 0x01
+#define DPLANE_NAT_CT_STATE_EST 0x02
+#define DPLANE_NAT_CT_STATE_REL 0x04
+#define DPLANE_NAT_CT_STATE_TRK 0x08
+#define DPLANE_NAT_CT_STATE_INV 0x10
+#define DPLANE_NAT_CT_STATE_RPL 0x20
+
+/* Conntrack action flags */
+#define DPLANE_NAT_CT_COMMIT  0x01 /* commit the connection */
+#define DPLANE_NAT_CT_NAT     0x02 /* apply (existing) NAT */
+#define DPLANE_NAT_CT_NAT_SRC 0x04 /* set up source NAT to nat_addr */
+#define DPLANE_NAT_CT_NAT_DST 0x08 /* set up destination NAT to nat_addr[:nat_port] */
+
+struct dplane_nat_tc {
+	enum dplane_nat_tc_obj obj;
+
+	/* Interface the object is attached to */
+	ifindex_t ifindex;
+	char ifname[IFNAMSIZ];
+
+	/* clsact hook: egress if true, ingress otherwise */
+	bool egress;
+
+	/* Filter location; a handle of 0 on delete means "the whole prio" */
+	uint32_t chain;
+	uint16_t prio;
+	uint32_t handle;
+
+	/* Match */
+	uint32_t match;
+	char indev[IFNAMSIZ];
+	struct in_addr src_ip; /* host match */
+	struct in_addr dst_ip; /* host match */
+	uint8_t ct_state;
+	uint8_t ct_state_mask;
+	uint8_t ip_proto;
+	uint16_t dst_port; /* host order */
+
+	/* Action */
+	enum dplane_nat_tc_action action;
+	uint8_t ct_flags;
+	uint16_t ct_zone;
+	struct in_addr nat_addr;
+	uint16_t nat_port; /* host order, 0 keeps the port */
+
+	/* Control after the action: pass, or continue in another chain */
+	bool goto_chain;
+	uint32_t goto_chain_index;
+};
+
+enum zebra_dplane_result dplane_nat_tc_install(struct zebra_ns *zns,
+					       const struct dplane_nat_tc *tc);
+/*
+ * Delete a NAT tc object. If 'ignore_errors' is set the kernel's answer is
+ * not reported (used for best-effort cleanup of objects that may not exist).
+ */
+enum zebra_dplane_result dplane_nat_tc_delete(struct zebra_ns *zns, const struct dplane_nat_tc *tc,
+					      bool ignore_errors);
+
+const struct dplane_nat_tc *dplane_ctx_get_nat_tc(const struct zebra_dplane_ctx *ctx);
+bool dplane_ctx_nat_tc_ignore_errors(const struct zebra_dplane_ctx *ctx);
+
+/*
  * Enqueue a kernel TC qdisc notification from the dplane thread to
  * the zebra master thread for policy processing. The kernel-specific
  * message type is translated into a generic dplane_tc_qdisc_notify_e
@@ -1226,6 +1353,53 @@ enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
 enum zebra_dplane_result
 dplane_gre_set(struct interface *ifp, struct interface *ifp_link,
 	       unsigned int mtu, const struct zebra_l2info_gre *gre_info);
+
+/*
+ * Link creation from configuration.
+ *
+ * 'link_ifindex' is the already-resolved ifindex of the parent (vlan) or dev
+ * (gre) the new link is stacked on; 0 if the link type has no such dependency.
+ * The request is idempotent: if the kernel already has the link, the create
+ * is treated as success without modifying the existing link.
+ */
+struct zebra_link_params;
+enum zebra_dplane_result
+dplane_link_create(struct interface *ifp, const struct zebra_link_params *params,
+		   ifindex_t link_ifindex);
+
+/* Delete a link in the kernel; 'ifp' must have a valid ifindex. */
+enum zebra_dplane_result dplane_link_delete(struct interface *ifp);
+
+/*
+ * Set the master of an interface (any master type: bridge, bond, vrf, ...).
+ * A master_ifindex of 0 releases the interface from its current master.
+ */
+enum zebra_dplane_result dplane_link_master_set(struct interface *ifp,
+						ifindex_t master_ifindex);
+
+/* Apply one bridge-port request (vlan add/del, isolation) to 'ifp'. */
+struct zebra_link_brport_req;
+enum zebra_dplane_result
+dplane_link_brport_set(struct interface *ifp, const struct zebra_link_brport_req *req);
+
+/* Apply bridge or bridge port settings (a copy of 'req' is kept). */
+struct zebra_link_opts_req;
+enum zebra_dplane_result dplane_link_opts_set(struct interface *ifp,
+					      const struct zebra_link_opts_req *req);
+
+/* Set the MTU of 'ifp'. */
+enum zebra_dplane_result dplane_link_mtu_set(struct interface *ifp, uint32_t mtu);
+
+/* Accessors for the link ops */
+const struct zebra_link_params *
+dplane_ctx_link_get_params(const struct zebra_dplane_ctx *ctx);
+ifindex_t dplane_ctx_link_get_link_ifindex(const struct zebra_dplane_ctx *ctx);
+ifindex_t dplane_ctx_link_get_master_ifindex(const struct zebra_dplane_ctx *ctx);
+const struct zebra_link_brport_req *
+dplane_ctx_link_get_brport(const struct zebra_dplane_ctx *ctx);
+const struct zebra_link_opts_req *
+dplane_ctx_link_get_opts(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_link_get_mtu(const struct zebra_dplane_ctx *ctx);
 
 /*
  * Enqueue an SRv6 encap source address set

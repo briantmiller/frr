@@ -51,6 +51,7 @@ zebra_zebra_SOURCES = \
 	zebra/kernel_socket.c \
 	zebra/label_manager.c \
 	zebra/main.c \
+	zebra/nat_netlink.c \
 	zebra/netconf_netlink.c \
 	zebra/redistribute.c \
 	zebra/router-id.c \
@@ -66,12 +67,16 @@ zebra_zebra_SOURCES = \
 	zebra/tc_netlink.c \
 	zebra/tc_socket.c \
 	zebra/zapi_msg.c \
+	zebra/zebra_dbw.c \
 	zebra/zebra_affinitymap.c \
 	zebra/zebra_dplane.c \
 	zebra/zebra_errors.c \
 	zebra/zebra_gr.c \
 	zebra/zebra_l2.c \
 	zebra/zebra_l2_bridge_if.c \
+	zebra/zebra_link_cfg.c \
+	zebra/zebra_link_netlink.c \
+	zebra/zebra_link_opts.c \
 	zebra/zebra_evpn.c \
 	zebra/zebra_evpn_mac.c \
 	zebra/zebra_evpn_neigh.c \
@@ -85,6 +90,7 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_srv6.c \
 	zebra/zebra_srv6_vty.c \
 	zebra/zebra_mroute.c \
+	zebra/zebra_nat.c \
 	zebra/zebra_nb.c \
 	zebra/zebra_nb_config.c \
 	zebra/zebra_nb_rpcs.c \
@@ -99,6 +105,7 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_ptm_redistribute.c \
 	zebra/zebra_pw.c \
 	zebra/zebra_rib.c \
+	zebra/zebra_dhcp.c \
 	zebra/zebra_router.c \
 	zebra/zebra_rnh.c \
 	zebra/zebra_routemap.c \
@@ -107,6 +114,11 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_script.c \
 	zebra/zebra_srte.c \
 	zebra/zebra_tc.c \
+	zebra/zebra_qos.c \
+	zebra/zebra_qos_nb.c \
+	zebra/zebra_acl_ext.c \
+	zebra/zebra_acl_flower.c \
+	zebra/zebra_acl_group.c \
 	zebra/zebra_trace.c \
 	zebra/zebra_vrf.c \
 	zebra/zebra_vty.c \
@@ -131,6 +143,12 @@ clippy_scan += \
 	zebra/dpdk/zebra_dplane_dpdk_vty.c \
 	zebra/label_manager.c \
 	zebra/zebra_cli.c \
+	zebra/zebra_dhcp.c \
+	zebra/zebra_nat.c \
+	zebra/zebra_dbw.c \
+	zebra/zebra_qos.c \
+	zebra/zebra_qos_cli.c \
+	zebra/zebra_acl_group.c \
 	# end
 
 nobase_pkginclude_HEADERS += \
@@ -143,6 +161,8 @@ nobase_pkginclude_HEADERS += \
 	zebra/kernel_netlink.h \
 	zebra/kernel_socket.h \
 	zebra/label_manager.h \
+	zebra/nat_netlink.h \
+	zebra/nat_port.h \
 	zebra/netconf_netlink.h \
 	zebra/redistribute.h \
 	zebra/rib.h \
@@ -156,6 +176,7 @@ nobase_pkginclude_HEADERS += \
 	zebra/tc_netlink.h \
 	zebra/zapi_msg.h \
 	zebra/zebra_affinitymap.h \
+	zebra/zebra_dhcp.h \
 	zebra/zebra_dplane.h \
 	zebra/zebra_errors.h \
 	zebra/zebra_evpn.h \
@@ -171,6 +192,7 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_srv6.h \
 	zebra/zebra_srv6_vty.h \
 	zebra/zebra_mroute.h \
+	zebra/zebra_nat.h \
 	zebra/zebra_nb.h \
 	zebra/zebra_netns_id.h \
 	zebra/zebra_netns_notify.h \
@@ -189,6 +211,10 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_script.h \
 	zebra/zebra_srte.h \
 	zebra/zebra_tc.h \
+	zebra/zebra_qos.h \
+	zebra/zebra_acl_ext.h \
+	zebra/zebra_acl_flower.h \
+	zebra/zebra_acl_group.h \
 	zebra/zebra_trace.h \
 	zebra/zebra_vrf.h \
 	zebra/zebra_vxlan.h \
@@ -196,11 +222,16 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_evpn_mh.h \
 	zebra/zebra_neigh.h \
 	zebra/zebra_l2_bridge_if.h \
+	zebra/zebra_link_cfg.h \
+	zebra/zebra_link_cfg_if.h \
+	zebra/zebra_link_netlink.h \
+	zebra/zebra_link_opts.h \
 	zebra/zebra_vxlan_if.h \
 	zebra/zserv.h \
 	# end
 
 noinst_HEADERS += \
+	zebra/zebra_dbw.h \
 	zebra/dpdk/zebra_dplane_dpdk.h \
 	zebra/dpdk/zebra_dplane_dpdk_private.h \
 	# end
@@ -233,6 +264,7 @@ endif
 
 nodist_zebra_zebra_SOURCES = \
 	yang/frr-zebra.yang.c \
+	yang/frr-qos.yang.c \
 	yang/frr-zebra-route-map.yang.c \
 	# end
 

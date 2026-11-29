@@ -99,6 +99,8 @@ int zebra_debugs_debug_dplane_detail_modify(struct nb_cb_modify_args *args);
 int zebra_debugs_debug_dplane_detail_destroy(struct nb_cb_destroy_args *args);
 int zebra_debugs_debug_mlag_modify(struct nb_cb_modify_args *args);
 int zebra_debugs_debug_mlag_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_ipv4_dhcp_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_ipv4_dhcp_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_ipv4_addrs_create(struct nb_cb_create_args *args);
 int lib_interface_zebra_ipv4_addrs_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_ipv4_addrs_label_modify(struct nb_cb_modify_args *args);
@@ -118,8 +120,43 @@ int lib_interface_zebra_enabled_modify(struct nb_cb_modify_args *args);
 int lib_interface_zebra_enabled_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_bandwidth_modify(struct nb_cb_modify_args *args);
 int lib_interface_zebra_bandwidth_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_master_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_master_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_mtu_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_mtu_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bond_options_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bond_options_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bond_options_primary_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bond_options_primary_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bond_options_arp_ip_target_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_bond_options_arp_ip_target_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bond_options_ns_ip6_target_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_bond_options_ns_ip6_target_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bridge_options_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bridge_options_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bridge_port_options_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bridge_port_options_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_bridge_vlan_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_bridge_vlan_destroy(struct nb_cb_destroy_args *args);
+void lib_interface_zebra_bridge_vlan_apply_finish(struct nb_cb_apply_finish_args *args);
+int lib_interface_zebra_bridge_vlan_mode_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bridge_pvid_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_bridge_pvid_destroy(struct nb_cb_destroy_args *args);
+/*
+ * link-type/<kind>: all kinds share these callbacks.  The real work is done
+ * in apply_finish, which looks at the complete container once per transaction.
+ */
+int lib_interface_zebra_link_type_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_link_type_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_link_type_param_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_link_type_param_destroy(struct nb_cb_destroy_args *args);
+void lib_interface_zebra_link_type_apply_finish(struct nb_cb_apply_finish_args *args);
+int lib_interface_zebra_detected_bandwidth_aggregate_modify(
+	struct nb_cb_modify_args *args);
 int lib_interface_zebra_mpls_modify(struct nb_cb_modify_args *args);
 int lib_interface_zebra_mpls_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_ip_nat_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_ip_nat_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_link_params_create(struct nb_cb_create_args *args);
 int lib_interface_zebra_link_params_destroy(struct nb_cb_destroy_args *args);
 void lib_interface_zebra_link_params_apply_finish(
@@ -336,6 +373,11 @@ int lib_vrf_zebra_netns_table_range_create(struct nb_cb_create_args *args);
 int lib_vrf_zebra_netns_table_range_destroy(struct nb_cb_destroy_args *args);
 int lib_vrf_zebra_netns_table_range_start_modify(struct nb_cb_modify_args *args);
 int lib_vrf_zebra_netns_table_range_end_modify(struct nb_cb_modify_args *args);
+int lib_vrf_zebra_nat_static_create(struct nb_cb_create_args *args);
+int lib_vrf_zebra_nat_static_destroy(struct nb_cb_destroy_args *args);
+void lib_vrf_zebra_nat_static_apply_finish(struct nb_cb_apply_finish_args *args);
+int lib_vrf_zebra_nat_static_global_modify(struct nb_cb_modify_args *args);
+int lib_vrf_zebra_nat_static_global_destroy(struct nb_cb_destroy_args *args);
 int lib_vrf_zebra_mpls_fec_nexthop_resolution_modify(
 	struct nb_cb_modify_args *args);
 int lib_vrf_zebra_mpls_fec_nexthop_resolution_destroy(

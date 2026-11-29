@@ -116,6 +116,34 @@ struct ospf_if_params {
 	/* Prefix-Suppression */
 	DECLARE_IF_PARAM(bool, prefix_suppression);
 
+	/* RFC 4915 MT-ID specific output costs, indexed by MT-ID.
+	 * Only used in the interface default params; allocated on demand,
+	 * 0 means "not configured" for that MT-ID.
+	 */
+	uint16_t *mt_cost;
+	/* Packet-pair link speed probing (interface-wide only). */
+	DECLARE_IF_PARAM(bool, pp_enable);
+	DECLARE_IF_PARAM(uint16_t, pp_interval); /* seconds */
+	DECLARE_IF_PARAM(uint8_t, pp_probes);	 /* pairs per sample */
+	DECLARE_IF_PARAM(uint8_t, pp_dscp);	 /* 0-63 */
+	DECLARE_IF_PARAM(bool, pp_responder);	 /* measure peers only */
+	DECLARE_IF_PARAM(uint8_t, pp_smooth_weight);	/* % per sample */
+	DECLARE_IF_PARAM(uint16_t, pp_step_threshold); /* %, 0 = off */
+	DECLARE_IF_PARAM(uint8_t, pp_step_samples);
+	DECLARE_IF_PARAM(uint8_t, pp_loss_adjust); /* pktpair_loss_adjust */
+	DECLARE_IF_PARAM(uint8_t, pp_loss_weight); /* % per sample */
+	DECLARE_IF_PARAM(uint8_t, pp_hold_samples);
+	DECLARE_IF_PARAM(uint16_t, pp_train_span); /* ms, 0 = pairs */
+	DECLARE_IF_PARAM(uint8_t, pp_train_count);
+	DECLARE_IF_PARAM(uint16_t, pp_train_max);
+	DECLARE_IF_PARAM(uint8_t, pp_train_skip); /* % */
+	DECLARE_IF_PARAM(uint8_t, pp_train_est);  /* pktpair_train_estimate */
+	DECLARE_IF_PARAM(uint32_t, pp_sched_period); /* ms, 0 = off */
+	DECLARE_IF_PARAM(uint32_t, pp_sched_offset);
+	DECLARE_IF_PARAM(uint16_t, pp_sched_guard);
+	DECLARE_IF_PARAM(uint8_t, pp_smooth_window); /* 0 = moving average */
+	DECLARE_IF_PARAM(uint8_t, pp_smooth_pct);
+
 	/* Authentication data. */
 	uint8_t auth_simple[OSPF_AUTH_SIMPLE_SIZE + 1]; /* Simple password. */
 	uint8_t auth_simple__config : 1;
@@ -318,6 +346,9 @@ struct ospf_interface {
 	/* Neighbor information. */
 	struct route_table *nbrs;       /* OSPF Neighbor List */
 	struct ospf_neighbor *nbr_self; /* Neighbor Self */
+
+	/* Packet-pair probing session (NULL when not running). */
+	struct pktpair_session *pp;
 	/* BFD session entries for this interface (keyed by neighbor endpoint). */
 	struct route_table *bfd_sessions;
 #define DR(I)			((I)->nbr_self->d_router)

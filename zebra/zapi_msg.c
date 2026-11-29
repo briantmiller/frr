@@ -47,6 +47,7 @@
 #include "zebra/zebra_tc.h"
 #include "zebra/table_manager.h"
 #include "zebra/zapi_msg.h"
+#include "zebra/zebra_dbw.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_mlag.h"
 #include "zebra/connected.h"
@@ -3564,6 +3565,8 @@ static inline void zread_tc_filter(ZAPI_HANDLER_ARGS)
 		switch (filter.filter.kind) {
 		case TC_FILTER_FLOWER: {
 			STREAM_GETL(s, filter.filter.u.flower.filter_bm);
+			/* raw keys are only built by zebra itself (QoS) */
+			UNSET_FLAG(filter.filter.u.flower.filter_bm, TC_FLOWER_RAW_KEYS);
 			uint32_t filter_bm = filter.filter.u.flower.filter_bm;
 
 			if (filter_bm & TC_FLOWER_IP_PROTOCOL)
@@ -4230,6 +4233,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
+	[ZEBRA_DETECTED_BW_UPDATE] = zread_detected_bw,
 };
 
 /*
