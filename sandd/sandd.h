@@ -195,16 +195,45 @@ struct sand_if {
 /* ------------------------------------------------------------------ */
 
 #define SAND_XP_NETWORK	 0x01
-#define SAND_XP_REDIST	 0x02
 
 PREDECL_RBTREE_UNIQ(sand_xpfx);
+
+/* One redistribution source of a prefix */
+struct sand_xsrc {
+	uint8_t type; /* ZEBRA_ROUTE_* */
+	uint16_t metric;
+};
 
 struct sand_xpfx {
 	struct sand_xpfx_item item;
 	struct prefix p;
-	uint16_t metric;
-	uint8_t src; /* SAND_XP_* bitmask */
+	uint8_t src;	     /* SAND_XP_NETWORK if configured by "network" */
+	uint16_t net_metric; /* metric from the network statement */
+	uint8_t n_redist;
+	struct sand_xsrc *redist; /* sources that redistribute it */
 };
+
+/* Advertised metric: the network statement's, else the lowest source's */
+extern uint16_t sand_xpfx_metric(const struct sand_xpfx *x);
+
+/* Redistribution configuration per address family and route type */
+struct sand_redist_cfg {
+	bool on;
+	bool metric_set;
+	uint16_t metric;
+	char *rmap_name;
+	struct route_map *rmap;
+	uint32_t count; /* prefixes currently accepted from this source */
+};
+
+/* What a redistribution route-map sees and may change */
+struct sand_rmap_obj {
+	uint32_t src_metric; /* metric of the route in its own protocol */
+	uint32_t tag;
+	uint32_t metric;     /* metric SAND will advertise (settable) */
+};
+
+#define SAND_DEFAULT_REDIST_LIMIT 10000
 
 extern int sand_xpfx_cmp(const struct sand_xpfx *a, const struct sand_xpfx *b);
 DECLARE_RBTREE_UNIQ(sand_xpfx, struct sand_xpfx, item, sand_xpfx_cmp);
@@ -289,6 +318,9 @@ struct sand {
 
 	bool silent;
 	uint16_t silent_hold;
+
+	uint32_t redist_limit;	     /* max redistributed prefixes advertised */
+	uint32_t redist_suppressed; /* over the limit at last origination */
 
 	int sock;
 	struct event *t_read;
@@ -428,8 +460,19 @@ extern int sand_rtr_hears(uint32_t listener, uint32_t sender,
 extern void sand_zebra_init(void);
 extern void sand_zebra_stop(void);
 extern void sand_zebra_route(bool add, struct sand_route *rt);
-extern void sand_zebra_redistribute(afi_t afi, int type, bool on);
-extern bool sand_redist_get(afi_t afi, int type);
+extern void sand_zebra_redistribute(afi_t afi, int type, bool on,
+				    bool metric_set, uint16_t metric,
+				    const char *rmap_name);
+extern const struct sand_redist_cfg *sand_redist_cfg_get(afi_t afi, int type);
+extern void sand_redist_rmap_update(const char *name);
+struct access_list;
+struct prefix_list;
+extern void sand_redist_filter_update(struct access_list *al);
+extern void sand_redist_plist_update(struct prefix_list *pl);
+extern void sand_redist_flush(void);
+
+/* sand_routemap.c */
+extern void sand_routemap_init(void);
 extern int sand_neigh_set(bool add, struct sand_neigh *n);
 extern void sand_xpfx_flush(void);
 extern void sand_network_set(const struct prefix *p, bool on, uint16_t metric);

@@ -10,6 +10,7 @@
 #include "prefix.h"
 #include "vrf.h"
 #include "json.h"
+#include "routemap.h"
 
 #include "sandd/sandd.h"
 
@@ -68,18 +69,30 @@ static int sand_config_write(struct vty *vty)
 	frr_each (sand_xpfx, &sand->xpfx, x) {
 		if (!(x->src & SAND_XP_NETWORK))
 			continue;
-		if (x->metric)
+		if (x->net_metric)
 			vty_out(vty, " network %pFX metric %u\n", &x->p,
-				x->metric);
+				x->net_metric);
 		else
 			vty_out(vty, " network %pFX\n", &x->p);
 	}
 	for (afi = AFI_IP; afi <= AFI_IP6; afi++)
-		for (t = 0; t < ZEBRA_ROUTE_MAX; t++)
-			if (sand_redist_get(afi, t))
-				vty_out(vty, " redistribute %s %s\n",
-					afi == AFI_IP ? "ipv4" : "ipv6",
-					zebra_route_string(t));
+		for (t = 0; t < ZEBRA_ROUTE_MAX; t++) {
+			const struct sand_redist_cfg *c =
+				sand_redist_cfg_get(afi, t);
+
+			if (!c->on)
+				continue;
+			vty_out(vty, " redistribute %s %s",
+				afi == AFI_IP ? "ipv4" : "ipv6",
+				zebra_route_string(t));
+			if (c->metric_set)
+				vty_out(vty, " metric %u", c->metric);
+			if (c->rmap_name)
+				vty_out(vty, " route-map %s", c->rmap_name);
+			vty_out(vty, "\n");
+		}
+	if (sand->redist_limit != SAND_DEFAULT_REDIST_LIMIT)
+		vty_out(vty, " redistribute-limit %u\n", sand->redist_limit);
 	if (sand->silent)
 		vty_out(vty, " silent hold %u\n", sand->silent_hold);
 	vty_out(vty, "exit\n!\n");
@@ -163,23 +176,61 @@ DEFUN (sand_network,
 
 DEFUN (sand_redistribute,
        sand_redistribute_cmd,
-       "[no] redistribute <ipv4|ipv6> <connected|static|kernel>",
+       "[no] redistribute <ipv4 " FRR_IP_REDIST_STR_SANDD "|ipv6 " FRR_IP6_REDIST_STR_SANDD "> [{metric (0-65535)|route-map RMAP_NAME}]",
        NO_STR
        "Advertise routes from another source\n"
        "IPv4 routes\n"
+       FRR_IP_REDIST_HELP_STR_SANDD
        "IPv6 routes\n"
-       "Connected routes\n"
-       "Static routes\n"
-       "Kernel routes\n")
+       FRR_IP6_REDIST_HELP_STR_SANDD
+       "Metric to advertise (default 0)\n"
+       "Metric value\n"
+       "Route map to filter or modify routes\n"
+       "Route map name\n")
 {
 	bool no = strmatch(argv[0]->text, "no");
-	int idx = no ? 2 : 1;
-	afi_t afi = strmatch(argv[idx]->text, "ipv4") ? AFI_IP : AFI_IP6;
-	int type = proto_redistnum(afi, argv[idx + 1]->text);
+	int idx = 0, type;
+	afi_t afi;
+	bool metric_set = false;
+	uint16_t metric = 0;
+	const char *rmap = NULL;
 
-	if (type < 0)
+	if (argv_find(argv, argc, "ipv4", &idx))
+		afi = AFI_IP;
+	else if (argv_find(argv, argc, "ipv6", &idx))
+		afi = AFI_IP6;
+	else
 		return CMD_WARNING_CONFIG_FAILED;
-	sand_zebra_redistribute(afi, type, !no);
+	type = proto_redistnum(afi, argv[idx + 1]->text);
+	if (type < 0 || type == ZEBRA_ROUTE_SAND) {
+		vty_out(vty, "%% Invalid route type\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	idx = 0;
+	if (argv_find(argv, argc, "metric", &idx)) {
+		metric_set = true;
+		metric = strtoul(argv[idx + 1]->arg, NULL, 10);
+	}
+	idx = 0;
+	if (argv_find(argv, argc, "route-map", &idx))
+		rmap = argv[idx + 1]->arg;
+
+	sand_zebra_redistribute(afi, type, !no, metric_set, metric, rmap);
+	return CMD_SUCCESS;
+}
+
+DEFUN (sand_redistribute_limit,
+       sand_redistribute_limit_cmd,
+       "[no] redistribute-limit [(1-1000000)]",
+       NO_STR
+       "Most redistributed prefixes to advertise (network statements are not counted)\n"
+       "Prefixes (default 10000)\n")
+{
+	if (strmatch(argv[0]->text, "no") || argc < 2)
+		sand->redist_limit = SAND_DEFAULT_REDIST_LIMIT;
+	else
+		sand->redist_limit = strtoul(argv[1]->arg, NULL, 10);
+	sand_schedule_orig();
 	return CMD_SUCCESS;
 }
 
@@ -866,6 +917,74 @@ DEFUN (show_sand_route,
 	return CMD_SUCCESS;
 }
 
+DEFUN (show_sand_redistribute,
+       show_sand_redistribute_cmd,
+       "show sand redistribute [json]",
+       SHOW_STR
+       SAND_STR
+       "Redistribution sources and how many prefixes each supplies\n"
+       JSON_STR)
+{
+	bool uj = use_json(argc, argv);
+	json_object *json = NULL, *jsrc = NULL;
+	afi_t afi;
+	int t;
+
+	if (uj) {
+		json = json_object_new_object();
+		jsrc = json_object_new_array();
+		json_object_object_add(json, "sources", jsrc);
+		json_object_int_add(json, "limit", sand->redist_limit);
+		json_object_int_add(json, "suppressed", sand->redist_suppressed);
+	} else {
+		vty_out(vty, "Redistribution (limit %u prefixes, %u not advertised)\n",
+			sand->redist_limit, sand->redist_suppressed);
+		vty_out(vty, "%-5s %-12s %7s %-20s %9s\n", "AFI", "Source",
+			"Metric", "Route-map", "Prefixes");
+	}
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++)
+		for (t = 0; t < ZEBRA_ROUTE_MAX; t++) {
+			const struct sand_redist_cfg *c =
+				sand_redist_cfg_get(afi, t);
+
+			if (!c->on)
+				continue;
+			if (uj) {
+				json_object *j = json_object_new_object();
+
+				json_object_string_add(j, "afi",
+						       afi == AFI_IP ? "ipv4"
+								     : "ipv6");
+				json_object_string_add(j, "source",
+						       zebra_route_string(t));
+				if (c->metric_set)
+					json_object_int_add(j, "metric",
+							    c->metric);
+				if (c->rmap_name) {
+					json_object_string_add(j, "routeMap",
+							       c->rmap_name);
+					json_object_boolean_add(j,
+								"routeMapDefined",
+								c->rmap != NULL);
+				}
+				json_object_int_add(j, "prefixes", c->count);
+				json_object_array_add(jsrc, j);
+				continue;
+			}
+			vty_out(vty, "%-5s %-12s %7u %-20s %9u%s\n",
+				afi == AFI_IP ? "ipv4" : "ipv6",
+				zebra_route_string(t),
+				c->metric_set ? c->metric : 0,
+				c->rmap_name ? c->rmap_name : "-", c->count,
+				c->rmap_name && !c->rmap
+					? "  (route-map not defined: denies all)"
+					: "");
+		}
+	if (uj)
+		return vty_json(vty, json);
+	return CMD_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ */
 /* debug                                                                */
 /* ------------------------------------------------------------------ */
@@ -929,6 +1048,7 @@ void sand_vty_init(void)
 	install_element(SAND_NODE, &sand_router_id_cmd);
 	install_element(SAND_NODE, &sand_network_cmd);
 	install_element(SAND_NODE, &sand_redistribute_cmd);
+	install_element(SAND_NODE, &sand_redistribute_limit_cmd);
 	install_element(SAND_NODE, &sand_lifetime_cmd);
 	install_element(SAND_NODE, &no_sand_lifetime_cmd);
 	install_element(SAND_NODE, &sand_summary_interval_cmd);
@@ -951,6 +1071,7 @@ void sand_vty_init(void)
 	install_element(VIEW_NODE, &show_sand_database_cmd);
 	install_element(VIEW_NODE, &show_sand_topology_cmd);
 	install_element(VIEW_NODE, &show_sand_route_cmd);
+	install_element(VIEW_NODE, &show_sand_redistribute_cmd);
 	install_element(ENABLE_NODE, &show_debugging_sand_cmd);
 	install_element(ENABLE_NODE, &debug_sand_cmd);
 	install_element(CONFIG_NODE, &debug_sand_cmd);

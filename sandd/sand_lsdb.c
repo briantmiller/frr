@@ -921,7 +921,7 @@ struct sand_build {
 	uint16_t pre; /* per-fragment preamble length */
 };
 
-#define SAND_MAX_BUILD 256
+#define SAND_MAX_BUILD 1024
 static struct sand_build builds[SAND_MAX_BUILD];
 static int nbuilds;
 
@@ -1020,26 +1020,46 @@ static void sand_build_iface(void)
 	}
 }
 
-static void sand_build_pfx(int family)
+static void sand_build_pfx(int family, uint32_t *redist_count)
 {
 	uint8_t type = family == AF_INET ? SAND_REC_PFX4 : SAND_REC_PFX6;
 	struct sand_build *b = NULL;
 	struct sand_xpfx *x;
 	uint8_t e[24];
+	bool full = false;
 
 	frr_each (sand_xpfx, &sand->xpfx, x) {
 		unsigned int nb;
 
 		if (x->p.family != family)
 			continue;
+		/* "network" prefixes always go out; redistributed ones only
+		 * up to the limit, so a full BGP table cannot flood the
+		 * network by accident */
+		if (!(x->src & SAND_XP_NETWORK)) {
+			if (*redist_count >= sand->redist_limit) {
+				sand->redist_suppressed++;
+				continue;
+			}
+			(*redist_count)++;
+		}
+		if (full) {
+			sand->redist_suppressed++;
+			continue;
+		}
 		if (!b)
 			b = sand_build_new(type, 0, NULL, 0);
 		nb = (x->p.prefixlen + 7) / 8;
-		sand_put16(e, x->metric);
+		sand_put16(e, sand_xpfx_metric(x));
 		e[2] = 0;
 		e[3] = x->p.prefixlen;
 		memcpy(e + 4, &x->p.u.prefix, nb);
 		b = sand_build_add(b, e, 4 + nb);
+		if (!b) {
+			/* no record space left at all */
+			full = true;
+			sand->redist_suppressed++;
+		}
 	}
 }
 
@@ -1112,10 +1132,18 @@ void sand_originate_now(void)
 	}
 
 	nbuilds = 0;
-	sand_build_router();
-	sand_build_iface();
-	sand_build_pfx(AF_INET);
-	sand_build_pfx(AF_INET6);
+	{
+		uint32_t redist_count = 0, before = sand->redist_suppressed;
+
+		sand->redist_suppressed = 0;
+		sand_build_router();
+		sand_build_iface();
+		sand_build_pfx(AF_INET, &redist_count);
+		sand_build_pfx(AF_INET6, &redist_count);
+		if (sand->redist_suppressed && !before)
+			zlog_warn("SAND: %u redistributed prefixes not advertised (limit %u); raise redistribute-limit or filter with a route-map",
+				  sand->redist_suppressed, sand->redist_limit);
+	}
 
 	/* New or changed content */
 	for (i = 0; i < nbuilds; i++) {
