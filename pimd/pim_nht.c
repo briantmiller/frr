@@ -327,14 +327,22 @@ static struct pim_nexthop_cache_rib *pim_pnc_get_rib(struct pim_instance *pim,
 	mode = pim_get_lookup_mode(pim, group, pnc->addr);
 
 	if (mode == MCAST_MRIB_ONLY)
+		return &pnc->mrib;
+	if (mode == MCAST_URIB_ONLY)
+		return &pnc->urib;
+
+	/*
+	 * Mixed modes: a table with no route never wins, whatever its
+	 * distance or prefix length say.  This matches the synchronous
+	 * lookup in zclient_lookup_nexthop_once().
+	 */
+	if (pnc->mrib.nexthop_num == 0)
+		return &pnc->urib;
+	if (pnc->urib.nexthop_num == 0)
+		return &pnc->mrib;
+
+	if (mode == MCAST_MIX_MRIB_FIRST || mode == MCAST_NO_CONFIG) {
 		pnc_rib = &pnc->mrib;
-	else if (mode == MCAST_URIB_ONLY)
-		pnc_rib = &pnc->urib;
-	else if (mode == MCAST_MIX_MRIB_FIRST || mode == MCAST_NO_CONFIG) {
-		if (pnc->mrib.nexthop_num > 0)
-			pnc_rib = &pnc->mrib;
-		else
-			pnc_rib = &pnc->urib;
 	} else if (mode == MCAST_MIX_DISTANCE) {
 		if (pnc->mrib.distance <= pnc->urib.distance)
 			pnc_rib = &pnc->mrib;
@@ -1979,6 +1987,11 @@ void pim_nexthop_update(struct vrf *vrf, struct prefix *match, struct zapi_route
 		pnc_rib->distance = nhr->distance;
 		pnc_rib->metric = nhr->metric;
 		pnc_rib->prefix_len = nhr->prefix.prefixlen;
+	} else {
+		/* No route: don't leave the withdrawn route's attributes behind */
+		pnc_rib->distance = 0;
+		pnc_rib->metric = 0;
+		pnc_rib->prefix_len = 0;
 	}
 
 	if (PIM_DEBUG_PIM_NHT)
