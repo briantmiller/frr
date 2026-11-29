@@ -1233,6 +1233,137 @@ def test_pim_mrib_rpf_lookup_source_group_lists(request):
         )
 
 
+def _verify_rp_iif(tgen, tc_name, iif):
+    """Verify the RP 10.0.0.1 for 224.0.0.0/4 on r4 resolves via iif"""
+    result = verify_pim_rp_info(
+        tgen,
+        None,
+        "r4",
+        "224.0.0.0/4",
+        iif,
+        "10.0.0.1",
+        "Static",
+        False,
+        "ipv4",
+        True,
+    )
+    assert result is True, "Testcase {} :Failed \n Error: {}".format(tc_name, result)
+
+
+def test_pim_mrib_dist_mode_empty_mrib(request):
+    """Test lower distance mode falls back to the URIB when the MRIB has no route"""
+    tgen = get_topogen()
+    tc_name = request.node.name
+    write_test_header(tc_name)
+
+    if tgen.routers_have_failure():
+        pytest.skip("skipped because of router(s) failure")
+
+    # No MRIB route for the RP: only the URIB route (distance 50) exists
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         no ip mroute 10.0.0.0/16 10.0.3.3 25
+         router pim
+          rpf-lookup-mode lower-distance
+         exit
+        exit
+        """
+    )
+
+    step("Verify rp-info uses the URIB nexthop when the MRIB is empty")
+    _verify_rp_iif(tgen, tc_name, "r4-eth0")
+
+
+def test_pim_mrib_dist_mode_mrib_added(request):
+    """Test lower distance mode moves to an MRIB route with a lower distance"""
+    tgen = get_topogen()
+    tc_name = request.node.name
+    write_test_header(tc_name)
+
+    if tgen.routers_have_failure():
+        pytest.skip("skipped because of router(s) failure")
+
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         ip mroute 10.0.0.0/16 10.0.3.3 25
+        exit
+        """
+    )
+
+    step("Verify rp-info uses the MRIB nexthop (distance 25 < 50)")
+    _verify_rp_iif(tgen, tc_name, "r4-eth1")
+
+
+def test_pim_mrib_dist_mode_mrib_withdrawn(request):
+    """Test lower distance mode returns to the URIB after the MRIB route is withdrawn"""
+    tgen = get_topogen()
+    tc_name = request.node.name
+    write_test_header(tc_name)
+
+    if tgen.routers_have_failure():
+        pytest.skip("skipped because of router(s) failure")
+
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         no ip mroute 10.0.0.0/16 10.0.3.3 25
+        exit
+        """
+    )
+
+    step("Verify rp-info returns to the URIB nexthop, not Unknown")
+    _verify_rp_iif(tgen, tc_name, "r4-eth0")
+
+
+def test_pim_mrib_prefix_mode_mrib_withdrawn(request):
+    """Test longer prefix mode returns to the URIB after the MRIB route is withdrawn"""
+    tgen = get_topogen()
+    tc_name = request.node.name
+    write_test_header(tc_name)
+
+    if tgen.routers_have_failure():
+        pytest.skip("skipped because of router(s) failure")
+
+    # MRIB /25 is longer than the URIB /24
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         ip mroute 10.0.0.0/25 10.0.3.3 25
+         router pim
+          rpf-lookup-mode longer-prefix
+         exit
+        exit
+        """
+    )
+
+    step("Verify rp-info uses the longer MRIB prefix")
+    _verify_rp_iif(tgen, tc_name, "r4-eth1")
+
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         no ip mroute 10.0.0.0/25 10.0.3.3 25
+        exit
+        """
+    )
+
+    step("Verify rp-info returns to the URIB nexthop, not Unknown")
+    _verify_rp_iif(tgen, tc_name, "r4-eth0")
+
+    # Restore the configured default
+    tgen.routers()["r4"].vtysh_cmd(
+        """
+        conf term
+         router pim
+          rpf-lookup-mode mrib-then-urib
+         exit
+        exit
+        """
+    )
+
+
 def test_memory_leak():
     """Run the memory leak test and report results."""
     tgen = get_topogen()
