@@ -13,6 +13,7 @@
 #include "zclient.h"
 #include "stream.h"
 #include "network.h"
+#include "routemap.h"
 
 #include "sandd/sandd.h"
 
@@ -147,52 +148,140 @@ int sand_neigh_set(bool add, struct sand_neigh *ne)
 }
 
 /* ------------------------------------------------------------------ */
-/* Locally originated prefixes: redistribution                          */
+/* Locally originated prefixes: network statements and redistribution  */
 /* ------------------------------------------------------------------ */
 
-static void sand_xpfx_set(const struct prefix *p, uint8_t src, bool on,
-			  uint16_t metric)
+DEFINE_MTYPE_STATIC(SANDD, SAND_XSRC, "SAND redistribution sources");
+DEFINE_MTYPE_STATIC(SANDD, SAND_RMAP_NAME, "SAND route-map name");
+
+static struct sand_redist_cfg redist_cfg[AFI_MAX][ZEBRA_ROUTE_MAX];
+
+uint16_t sand_xpfx_metric(const struct sand_xpfx *x)
+{
+	uint16_t m = UINT16_MAX;
+	uint8_t i;
+
+	if (x->src & SAND_XP_NETWORK)
+		return x->net_metric;
+	for (i = 0; i < x->n_redist; i++)
+		if (x->redist[i].metric < m)
+			m = x->redist[i].metric;
+	return x->n_redist ? m : 0;
+}
+
+static void sand_xpfx_free(struct sand_xpfx *x)
+{
+	sand_xpfx_del(&sand->xpfx, x);
+	XFREE(MTYPE_SAND_XSRC, x->redist);
+	XFREE(MTYPE_SAND_XPFX, x);
+}
+
+static struct sand_xpfx *sand_xpfx_get(const struct prefix *p, bool create)
 {
 	struct sand_xpfx ref = {}, *x;
 
 	ref.p = *p;
 	apply_mask(&ref.p);
 	x = sand_xpfx_find(&sand->xpfx, &ref);
-	if (on) {
-		if (!x) {
-			x = XCALLOC(MTYPE_SAND_XPFX, sizeof(*x));
-			x->p = ref.p;
-			sand_xpfx_add(&sand->xpfx, x);
-		}
-		x->src |= src;
-		if (src == SAND_XP_NETWORK || !(x->src & SAND_XP_NETWORK))
-			x->metric = metric;
-	} else if (x) {
-		x->src &= ~src;
-		if (!x->src) {
-			sand_xpfx_del(&sand->xpfx, x);
-			XFREE(MTYPE_SAND_XPFX, x);
-		}
+	if (!x && create) {
+		x = XCALLOC(MTYPE_SAND_XPFX, sizeof(*x));
+		x->p = ref.p;
+		sand_xpfx_add(&sand->xpfx, x);
 	}
-	sand_schedule_orig();
+	return x;
 }
 
 void sand_network_set(const struct prefix *p, bool on, uint16_t metric)
 {
-	sand_xpfx_set(p, SAND_XP_NETWORK, on, metric);
+	struct sand_xpfx *x = sand_xpfx_get(p, on);
+
+	if (!x)
+		return;
+	if (on) {
+		x->src |= SAND_XP_NETWORK;
+		x->net_metric = metric;
+	} else {
+		x->src &= ~SAND_XP_NETWORK;
+		x->net_metric = 0;
+		if (!x->n_redist)
+			sand_xpfx_free(x);
+	}
+	sand_schedule_orig();
+}
+
+/* Add, update or remove one redistribution source of a prefix */
+static void sand_redist_source(const struct prefix *p, int type, bool on,
+			       uint16_t metric)
+{
+	struct sand_xpfx *x = sand_xpfx_get(p, on);
+	afi_t afi = family2afi(p->family);
+	uint8_t i;
+
+	if (!x)
+		return;
+	for (i = 0; i < x->n_redist; i++)
+		if (x->redist[i].type == type)
+			break;
+
+	if (on) {
+		if (i == x->n_redist) {
+			x->redist = XREALLOC(MTYPE_SAND_XSRC, x->redist,
+					     (x->n_redist + 1) *
+						     sizeof(*x->redist));
+			x->redist[i].type = type;
+			x->n_redist++;
+			redist_cfg[afi][type].count++;
+		} else if (x->redist[i].metric == metric)
+			return; /* nothing changed */
+		x->redist[i].metric = metric;
+	} else {
+		if (i == x->n_redist)
+			return;
+		x->redist[i] = x->redist[x->n_redist - 1];
+		x->n_redist--;
+		if (redist_cfg[afi][type].count)
+			redist_cfg[afi][type].count--;
+		if (!x->n_redist && !(x->src & SAND_XP_NETWORK))
+			sand_xpfx_free(x);
+	}
+	sand_schedule_orig();
+}
+
+/* Forget every prefix one source supplied */
+static void sand_redist_drop_type(afi_t afi, int type)
+{
+	struct sand_xpfx *x;
+
+	frr_each_safe (sand_xpfx, &sand->xpfx, x) {
+		uint8_t i;
+
+		if (family2afi(x->p.family) != afi)
+			continue;
+		for (i = 0; i < x->n_redist; i++)
+			if (x->redist[i].type == type) {
+				sand_redist_source(&x->p, type, false, 0);
+				break;
+			}
+	}
+	redist_cfg[afi][type].count = 0;
 }
 
 void sand_xpfx_flush(void)
 {
 	struct sand_xpfx *x;
 
-	while ((x = sand_xpfx_pop(&sand->xpfx)))
+	while ((x = sand_xpfx_pop(&sand->xpfx))) {
+		XFREE(MTYPE_SAND_XSRC, x->redist);
 		XFREE(MTYPE_SAND_XPFX, x);
+	}
 }
 
 static int sand_zebra_read_route(ZAPI_CALLBACK_ARGS)
 {
 	struct zapi_route api;
+	struct sand_redist_cfg *cfg;
+	struct sand_rmap_obj obj = {};
+	afi_t afi;
 
 	if (zapi_route_decode(zclient->ibuf, &api) < 0)
 		return -1;
@@ -201,57 +290,137 @@ static int sand_zebra_read_route(ZAPI_CALLBACK_ARGS)
 	if (api.prefix.family == AF_INET6 &&
 	    IN6_IS_ADDR_LINKLOCAL(&api.prefix.u.prefix6))
 		return 0;
-	sand_xpfx_set(&api.prefix, SAND_XP_REDIST,
-		      cmd == ZEBRA_REDISTRIBUTE_ROUTE_ADD, 0);
+	if (api.type >= ZEBRA_ROUTE_MAX || api.type == ZEBRA_ROUTE_SAND)
+		return 0;
+	afi = family2afi(api.prefix.family);
+	if (afi != AFI_IP && afi != AFI_IP6)
+		return 0;
+	cfg = &redist_cfg[afi][api.type];
+
+	if (cmd == ZEBRA_REDISTRIBUTE_ROUTE_DEL || !cfg->on) {
+		sand_redist_source(&api.prefix, api.type, false, 0);
+		return 0;
+	}
+
+	obj.src_metric = CHECK_FLAG(api.message, ZAPI_MESSAGE_METRIC)
+				 ? api.metric
+				 : 0;
+	obj.tag = CHECK_FLAG(api.message, ZAPI_MESSAGE_TAG) ? api.tag : 0;
+	obj.metric = cfg->metric_set ? cfg->metric : 0;
+
+	if (cfg->rmap_name) {
+		/* a route-map that is named but not defined denies all,
+		 * as in the other FRR daemons */
+		if (!cfg->rmap ||
+		    route_map_apply(cfg->rmap, &api.prefix, &obj) ==
+			    RMAP_DENYMATCH) {
+			SAND_DBG(SAND_DEBUG_ZEBRA,
+				 "redistribute %s %pFX denied by route-map %s",
+				 zebra_route_string(api.type), &api.prefix,
+				 cfg->rmap_name);
+			sand_redist_source(&api.prefix, api.type, false, 0);
+			return 0;
+		}
+	}
+	if (obj.metric > SAND_METRIC_MAX)
+		obj.metric = SAND_METRIC_MAX;
+	SAND_DBG(SAND_DEBUG_ZEBRA, "redistribute %s %pFX metric %u",
+		 zebra_route_string(api.type), &api.prefix, obj.metric);
+	sand_redist_source(&api.prefix, api.type, true, obj.metric);
 	return 0;
 }
 
-static bool sand_redist[AFI_MAX][ZEBRA_ROUTE_MAX];
-
-bool sand_redist_get(afi_t afi, int type)
+const struct sand_redist_cfg *sand_redist_cfg_get(afi_t afi, int type)
 {
-	return sand_redist[afi][type];
+	return &redist_cfg[afi][type];
 }
 
-void sand_zebra_redistribute(afi_t afi, int type, bool on)
+/* Make zebra resend every route of one type, so new metric or route-map
+ * settings apply to all of them */
+static void sand_redist_resync(afi_t afi, int type)
 {
-	struct sand_xpfx *x;
+	sand_redist_drop_type(afi, type);
+	if (!sand_zclient)
+		return;
+	zclient_redistribute(ZEBRA_REDISTRIBUTE_DELETE, sand_zclient, afi, type,
+			     0, VRF_DEFAULT);
+	if (redist_cfg[afi][type].on)
+		zclient_redistribute(ZEBRA_REDISTRIBUTE_ADD, sand_zclient, afi,
+				     type, 0, VRF_DEFAULT);
+}
 
-	sand_redist[afi][type] = on;
-	if (!on) {
-		/* drop everything we had from redistribution; zebra will
-		 * resend the remaining types */
-		frr_each_safe (sand_xpfx, &sand->xpfx, x) {
-			if (!(x->src & SAND_XP_REDIST))
+void sand_zebra_redistribute(afi_t afi, int type, bool on, bool metric_set,
+			     uint16_t metric, const char *rmap_name)
+{
+	struct sand_redist_cfg *cfg = &redist_cfg[afi][type];
+	bool was_on = cfg->on;
+
+	if (cfg->rmap_name) {
+		route_map_counter_decrement(cfg->rmap);
+		XFREE(MTYPE_SAND_RMAP_NAME, cfg->rmap_name);
+		cfg->rmap = NULL;
+	}
+	cfg->on = on;
+	cfg->metric_set = on && metric_set;
+	cfg->metric = metric;
+	if (on && rmap_name) {
+		cfg->rmap_name = XSTRDUP(MTYPE_SAND_RMAP_NAME, rmap_name);
+		cfg->rmap = route_map_lookup_by_name(rmap_name);
+		route_map_counter_increment(cfg->rmap);
+	}
+
+	if (on && !was_on) {
+		if (sand_zclient)
+			zclient_redistribute(ZEBRA_REDISTRIBUTE_ADD,
+					     sand_zclient, afi, type, 0,
+					     VRF_DEFAULT);
+	} else if (!on && was_on) {
+		sand_redist_drop_type(afi, type);
+		if (sand_zclient)
+			zclient_redistribute(ZEBRA_REDISTRIBUTE_DELETE,
+					     sand_zclient, afi, type, 0,
+					     VRF_DEFAULT);
+	} else if (on)
+		sand_redist_resync(afi, type);
+}
+
+/* A route-map was added, deleted or changed */
+void sand_redist_rmap_update(const char *name)
+{
+	afi_t afi;
+	int t;
+
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++)
+		for (t = 0; t < ZEBRA_ROUTE_MAX; t++) {
+			struct sand_redist_cfg *cfg = &redist_cfg[afi][t];
+
+			if (!cfg->on || !cfg->rmap_name ||
+			    (name && strcmp(name, cfg->rmap_name)))
 				continue;
-			if (family2afi(x->p.family) != afi)
-				continue;
-			x->src &= ~SAND_XP_REDIST;
-			if (!x->src) {
-				sand_xpfx_del(&sand->xpfx, x);
-				XFREE(MTYPE_SAND_XPFX, x);
-			}
+			cfg->rmap = route_map_lookup_by_name(cfg->rmap_name);
+			sand_redist_resync(afi, t);
 		}
-		sand_schedule_orig();
-	}
-	if (sand_zclient)
-		zclient_redistribute(on ? ZEBRA_REDISTRIBUTE_ADD
-					: ZEBRA_REDISTRIBUTE_DELETE,
-				     sand_zclient, afi, type, 0, VRF_DEFAULT);
-	if (!on) {
-		/* re-request the types still configured */
-		int t;
+}
 
+/* Access-lists and prefix-lists can change what a route-map matches */
+void sand_redist_filter_update(struct access_list *al)
+{
+	sand_redist_rmap_update(NULL);
+}
+
+void sand_redist_plist_update(struct prefix_list *pl)
+{
+	sand_redist_rmap_update(NULL);
+}
+
+void sand_redist_flush(void)
+{
+	afi_t afi;
+	int t;
+
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++)
 		for (t = 0; t < ZEBRA_ROUTE_MAX; t++)
-			if (sand_redist[afi][t] && sand_zclient) {
-				zclient_redistribute(ZEBRA_REDISTRIBUTE_DELETE,
-						     sand_zclient, afi, t, 0,
-						     VRF_DEFAULT);
-				zclient_redistribute(ZEBRA_REDISTRIBUTE_ADD,
-						     sand_zclient, afi, t, 0,
-						     VRF_DEFAULT);
-			}
-	}
+			XFREE(MTYPE_SAND_RMAP_NAME, redist_cfg[afi][t].rmap_name);
 }
 
 /* ------------------------------------------------------------------ */

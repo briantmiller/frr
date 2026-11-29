@@ -17,6 +17,9 @@
 #include "memory.h"
 #include "libfrr.h"
 #include "vrf.h"
+#include "filter.h"
+#include "plist.h"
+#include "routemap.h"
 
 #include "sandd/sandd.h"
 
@@ -53,6 +56,9 @@ static FRR_NORETURN void sand_sigexit(void)
 	sand_zebra_stop();
 	vrf_terminate();
 	sand_terminate();
+	route_map_finish();
+	access_list_reset();
+	prefix_list_reset();
 	frr_fini();
 	exit(0);
 }
@@ -69,7 +75,9 @@ static struct frr_signal_t sand_signals[] = {
 };
 
 static const struct frr_yang_module_info *const sandd_yang_modules[] = {
+	&frr_filter_info,
 	&frr_interface_info,
+	&frr_route_map_info,
 	&frr_vrf_info,
 };
 
@@ -108,6 +116,9 @@ int main(int argc, char **argv)
 
 	sand_init();
 	sand_if_init();
+	access_list_init();
+	prefix_list_init();
+	sand_routemap_init();
 	sand_vty_init();
 	sand_zebra_init();
 

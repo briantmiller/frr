@@ -637,6 +637,9 @@ endif
 if RIPNGD
 rt_enabled += --enabled ripngd
 endif
+if SANDD
+rt_enabled += --enabled sandd
+endif
 if SHARPD
 rt_enabled += --enabled sharpd
 endif

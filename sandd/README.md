@@ -33,7 +33,8 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 | `router sand` | config | Start SAND |
 | `router-id A.B.C.D` | router | Router ID (default: zebra's) |
 | `network PREFIX [metric N]` | router | Advertise an IPv4 or IPv6 prefix |
-| `redistribute <ipv4\|ipv6> <connected\|static\|kernel>` | router | Advertise routes from another source |
+| `redistribute <ipv4\|ipv6> SOURCE [metric N] [route-map NAME]` | router | Advertise routes from another source: connected, static, kernel, ospf, ospf6, bgp, isis, rip, ripng, eigrp, babel, openfabric and others built into FRR |
+| `redistribute-limit (1-1000000)` | router | Most redistributed prefixes to advertise (default 10000); `network` prefixes are not counted |
 | `lifetime (300-65535)` | router | Record lifetime in seconds (default 3600) |
 | `summary-interval (5-6553)` | router | Seconds between Summaries (default 60) |
 | `silent [hold (60-65535)]` | router | Emissions control: stop transmitting; others keep routes to us for `hold` seconds |
@@ -41,7 +42,7 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 | `sand cost (1-65535)` | interface | Cost of links heard on this interface (default 10) |
 | `sand hello-interval (1-6553)` | interface | Default 10 s |
 | `sand hold-time (3-6553)` | interface | Default 40 s |
-| `show sand [interface\|neighbor\|database [detail]\|topology\|route] [json]` | view | State |
+| `show sand [interface\|neighbor\|database [detail]\|topology\|route\|redistribute] [json]` | view | State |
 | `debug sand <packet\|flood\|spf\|zebra\|events\|all>` | enable/config | Debugging |
 
 ## Notes
@@ -53,6 +54,15 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
   next hops `onlink`. Routes appear in the kernel as `proto 199`.
 - Host routes to every remote SAND interface's IPv4 address are installed
   so that replies take the return path instead of the connected route.
+- Redistributed routes carry metric 0 unless `metric` or a route-map
+  `set metric` says otherwise. Route-maps can match `ip address`,
+  `ip address prefix-list`, `ipv6 address`, `ipv6 address prefix-list`,
+  `metric` and `tag`, and can `set metric` (absolute, `+N` or `-N`).
+  A route-map that is named but not defined denies everything.
+- Every SAND router floods its prefixes to the whole network, so keep
+  redistribution small on slow links. `redistribute-limit` protects
+  against an accidental full BGP table.
+- Other daemons can `redistribute sand`.
 - No authentication yet. Run only where every transmitter is trusted.
 
 ## Testing
@@ -60,7 +70,7 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 Topotests (run as root from `tests/topotests`):
 
 ```
-python3 -m pytest -v sand_unidir_ring sand_mixed_mesh
+python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute
 ```
 
 - `sand_unidir_ring`: a ring of three one-way links. Convergence, routes
@@ -68,6 +78,9 @@ python3 -m pytest -v sand_unidir_ring sand_mixed_mesh
   crash, emissions control and duplicate router IDs.
 - `sand_mixed_mesh`: five routers, one-way and two-way links. ECMP over
   one-way paths, failover, and partition and heal.
+- `sand_redistribute`: BGP and OSPF neighbors around a one-way SAND ring.
+  Redistribution in both directions, metrics, route-maps and prefix-lists,
+  the prefix limit, and withdrawal.
 
 One-way links are made with iptables drop rules on the receiver's egress
 (`lib/sand.py`). The `show sand` commands all take `json`.

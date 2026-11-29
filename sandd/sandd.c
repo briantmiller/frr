@@ -61,6 +61,7 @@ void sand_init(void)
 	sand->summary_interval = SAND_DEFAULT_SUMMARY;
 	sand->port = SAND_DEFAULT_PORT;
 	sand->silent_hold = 3600;
+	sand->redist_limit = SAND_DEFAULT_REDIST_LIMIT;
 	inet_pton(AF_INET, SAND_DEFAULT_GROUP, &sand->group);
 	sand_lsdb_init_all();
 	sand_xpfx_init(&sand->xpfx);
@@ -122,6 +123,7 @@ void sand_stop(bool purge)
 /* Free everything at exit (after sand_stop) */
 void sand_terminate(void)
 {
+	sand_redist_flush();
 	sand_xpfx_flush();
 	sand_xpfx_fini(&sand->xpfx);
 	sand_rt_fini(&sand->routes);

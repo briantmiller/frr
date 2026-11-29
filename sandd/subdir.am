@@ -12,6 +12,7 @@ sandd_sandd_SOURCES = \
 	sandd/sand_lsdb.c \
 	sandd/sand_main.c \
 	sandd/sand_pkt.c \
+	sandd/sand_routemap.c \
 	sandd/sand_spf.c \
 	sandd/sand_vty.c \
 	sandd/sand_zebra.c \
