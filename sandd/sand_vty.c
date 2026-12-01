@@ -412,6 +412,35 @@ DEFUN (no_sand_if_hold,
 	return CMD_SUCCESS;
 }
 
+DEFUN (sand_if_recovery,
+       sand_if_recovery_cmd,
+       "sand recovery-time (0-3600)",
+       "SAND interface settings\n"
+       "Seconds a link heard here must be loss-free before its metric is lowered again\n"
+       "Seconds (0: lower at once)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct sand_if *sif = ifp->info;
+
+	sif->recovery_time = strtoul(argv[2]->arg, NULL, 10);
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_sand_if_recovery,
+       no_sand_if_recovery_cmd,
+       "no sand recovery-time [(0-3600)]",
+       NO_STR
+       "SAND interface settings\n"
+       "Seconds a link heard here must be loss-free before its metric is lowered again\n"
+       "Seconds\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct sand_if *sif = ifp->info;
+
+	sif->recovery_time = SAND_DEFAULT_RECOVERY;
+	return CMD_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ */
 /* show                                                                 */
 /* ------------------------------------------------------------------ */
@@ -525,6 +554,8 @@ DEFUN (show_sand_interface,
 			json_object_int_add(j, "helloInterval",
 					    sif->hello_interval);
 			json_object_int_add(j, "holdTime", sif->hold_time);
+			json_object_int_add(j, "recoveryTime",
+					    sif->recovery_time);
 			json_object_int_add(j, "listeners",
 					    sif->n_listeners == 0xff
 						    ? SAND_MAX_ECMP + 1
@@ -567,9 +598,9 @@ DEFUN (show_sand_neighbor,
 		json_object_object_add(json, "links", jlinks);
 	} else {
 		vty_out(vty, "Links heard (sender -> local interface):\n");
-		vty_out(vty, "%-15s %6s  %-16s %8s %7s %6s %10s\n", "Sender",
-			"If", "Local interface", "Deliver%", "Metric", "Age",
-			"Boot id");
+		vty_out(vty, "%-15s %4s  %-14s %8s %6s %6s %6s  %-10s %5s %10s\n",
+			"Sender", "If", "Local if", "Deliver%", "Metric",
+			"Adv", "Missed", "State", "Age", "Boot id");
 	}
 	for (i = 0; i < SAND_MAX_IFACES; i++) {
 		struct sand_if *sif = sand_if_by_idx(i);
@@ -593,15 +624,24 @@ DEFUN (show_sand_neighbor,
 				json_object_int_add(j, "deliveryPercent", pct);
 				json_object_int_add(j, "metric",
 						    sand_nbr_metric(n));
+				json_object_int_add(j, "advertisedMetric",
+						    n->adv_metric);
+				json_object_int_add(j, "missedHellos",
+						    n->misses);
+				json_object_string_add(j, "state",
+						       sand_nbr_state(n));
+				json_object_int_add(j, "recoverySecondsLeft",
+						    sand_nbr_recovery_left(n));
 				json_object_int_add(j, "ageSeconds",
 						    now - n->last_heard);
 				json_object_int_add(j, "bootId", n->boot_id);
 				json_object_array_add(jlinks, j);
 				continue;
 			}
-			vty_out(vty, "%-15s %6u  %-16s %7u%% %7u %5lds %10u\n",
+			vty_out(vty, "%-15s %4u  %-14s %7u%% %6u %6u %6u  %-10s %4lds %10u\n",
 				buf, n->ifidx, sif->ifp->name, pct,
-				sand_nbr_metric(n), (long)(now - n->last_heard),
+				sand_nbr_metric(n), n->adv_metric, n->misses,
+				sand_nbr_state(n), (long)(now - n->last_heard),
 				n->boot_id);
 		}
 	}
@@ -1070,6 +1110,8 @@ void sand_vty_init(void)
 	install_element(INTERFACE_NODE, &no_sand_if_hello_cmd);
 	install_element(INTERFACE_NODE, &sand_if_hold_cmd);
 	install_element(INTERFACE_NODE, &no_sand_if_hold_cmd);
+	install_element(INTERFACE_NODE, &sand_if_recovery_cmd);
+	install_element(INTERFACE_NODE, &no_sand_if_recovery_cmd);
 
 	install_element(VIEW_NODE, &show_sand_cmd);
 	install_element(VIEW_NODE, &show_sand_interface_cmd);

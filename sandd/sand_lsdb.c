@@ -238,7 +238,7 @@ uint32_t sand_lsdb_digest(void)
 /* Flooding (8.1, 8.2)                                                  */
 /* ------------------------------------------------------------------ */
 
-void sand_flood_all(const struct sand_key *k)
+void sand_flood_all(const struct sand_key *k, bool urgent)
 {
 	int i;
 
@@ -246,13 +246,13 @@ void sand_flood_all(const struct sand_key *k)
 		struct sand_if *sif = sand_if_by_idx(i);
 
 		if (sif && sif->running)
-			sand_flood_queue(sif, k);
+			sand_flood_queue(sif, k, urgent);
 	}
 }
 
 /* Flood a record learned from `from`, skipping interfaces whose only known
  * listener is `from` itself (it already has the record). */
-void sand_flood_except(const struct sand_key *k, uint32_t from)
+void sand_flood_except(const struct sand_key *k, uint32_t from, bool urgent)
 {
 	int i;
 
@@ -263,7 +263,7 @@ void sand_flood_except(const struct sand_key *k, uint32_t from)
 			continue;
 		if (sif->n_listeners == 1 && sif->listeners[0] == from)
 			continue;
-		sand_flood_queue(sif, k);
+		sand_flood_queue(sif, k, urgent);
 	}
 }
 
@@ -327,10 +327,10 @@ static int sand_queue_to_listener(uint32_t listener, const struct sand_key *k,
 		struct sand_if *sif = sand_if_by_idx(ifs[i]);
 
 		if (sif && sif->running)
-			sand_flood_queue(sif, k);
+			sand_flood_queue(sif, k, false);
 	}
 	if (n == 0 && all_if_unknown)
-		sand_flood_all(k);
+		sand_flood_all(k, false);
 	return n;
 }
 
@@ -354,7 +354,7 @@ static void sand_self_seen(const struct sand_key *k, uint32_t seq, bool purge,
 		    now - r->last_push >= SAND_MIN_ORIG_INTERVAL &&
 		    sand_rec_advertisable(r)) {
 			r->last_push = now;
-			sand_flood_all(k);
+			sand_flood_all(k, false);
 		}
 		return;
 	}
@@ -398,6 +398,70 @@ static void sand_self_seen(const struct sand_key *k, uint32_t seq, bool purge,
 /* ------------------------------------------------------------------ */
 /* Receiving records (8.1)                                              */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Is the new version of a record "bad news" - something that can break a
+ * path now in use?  Bad news is flooded without delay and triggers a fast
+ * route computation; good news waits for the normal batching (7.1, 8.2).
+ */
+static bool sand_rec_bad_news(const uint8_t *old, uint16_t oldlen,
+			      const uint8_t *new, uint16_t newlen)
+{
+	const uint8_t *p, *q, *oend = old + oldlen, *nend = new + newlen;
+
+	if (sand_get16(new + 12) == 0)
+		return true; /* purge */
+
+	switch (new[0]) {
+	case SAND_REC_ROUTER:
+		/* a link gone, or a link's metric up */
+		if (oldlen < SAND_REC_HDR_LEN + 4)
+			return false;
+		for (p = old + SAND_REC_HDR_LEN + 4; p + SAND_RTR_ENTRY_LEN <= oend;
+		     p += SAND_RTR_ENTRY_LEN) {
+			bool found = false;
+
+			if (newlen >= SAND_REC_HDR_LEN + 4)
+				for (q = new + SAND_REC_HDR_LEN + 4;
+				     q + SAND_RTR_ENTRY_LEN <= nend;
+				     q += SAND_RTR_ENTRY_LEN) {
+					if (memcmp(p, q, 8))
+						continue;
+					found = true;
+					if (sand_get16(q + 8) > sand_get16(p + 8))
+						return true;
+					break;
+				}
+			if (!found)
+				return true;
+		}
+		return false;
+	case SAND_REC_PFX4:
+	case SAND_REC_PFX6:
+		/* a prefix withdrawn, or its metric up */
+		for (p = old + SAND_REC_HDR_LEN; oend - p >= 4;) {
+			unsigned int nb = (p[3] + 7) / 8;
+			bool found = false;
+
+			for (q = new + SAND_REC_HDR_LEN; nend - q >= 4;) {
+				unsigned int nb2 = (q[3] + 7) / 8;
+
+				if (q[3] == p[3] && !memcmp(q + 4, p + 4, nb)) {
+					found = true;
+					if (sand_get16(q) > sand_get16(p))
+						return true;
+					break;
+				}
+				q += 4 + nb2;
+			}
+			if (!found)
+				return true;
+			p += 4 + nb;
+		}
+		return false;
+	}
+	return false;
+}
 
 /* Did a Router record update add a link from us?  Then that router just
  * started hearing one of our interfaces: send it a Summary (8.3). */
@@ -489,7 +553,7 @@ void sand_rx_update(struct sand_if *sif, uint32_t sender, const uint8_t *body,
 			if (!r && purge) {
 				/* nothing to withdraw; just pass it on */
 			}
-			if (r && k.type == SAND_REC_ROUTER && r->data) {
+			if (r && r->data && !r->placeholder) {
 				old = XMALLOC(MTYPE_TMP, r->len);
 				memcpy(old, r->data, r->len);
 				oldlen = r->len;
@@ -500,7 +564,11 @@ void sand_rx_update(struct sand_if *sif, uint32_t sender, const uint8_t *body,
 				 &(struct in_addr){htonl(k.orig)}, seq,
 				 purge ? " (purge)" : "");
 			sand_rec_install(p, rlen);
-			sand_flood_except(&k, sender);
+			if (old && sand_rec_bad_news(old, oldlen, p, rlen)) {
+				sand_flood_except(&k, sender, true);
+				sand_spf_schedule_urgent();
+			} else
+				sand_flood_except(&k, sender, false);
 			if (k.type == SAND_REC_ROUTER && !purge)
 				sand_check_new_listener(old, oldlen, p, rlen);
 			XFREE(MTYPE_TMP, old);
@@ -508,7 +576,7 @@ void sand_rx_update(struct sand_if *sif, uint32_t sender, const uint8_t *body,
 			   sand_rec_advertisable(r)) {
 			/* sender is behind: push our newer copy (8.1 step 4) */
 			r->last_push = now;
-			sand_flood_all(&k);
+			sand_flood_all(&k, false);
 		}
 		p += rlen;
 	}
@@ -977,7 +1045,7 @@ static void sand_build_router(void)
 		if (!sif || !sif->running)
 			continue;
 		for (n = sif->nbrs; n; n = n->next) {
-			uint16_t m = sand_nbr_metric(n);
+			uint16_t m = sand_nbr_adv_metric(n);
 
 			n->adv_metric = m;
 			sand_put16(e, sif->idx);
@@ -1081,6 +1149,7 @@ static void sand_orig_one(const struct sand_key *k, const uint8_t *body,
 	uint32_t seq = r ? r->seq + 1 : 1;
 	uint16_t len = SAND_REC_HDR_LEN + (purge ? 0 : blen);
 	uint16_t lifetime;
+	bool urgent;
 
 	if (seq == 0xffffffff) {
 		/* 7.5: purge and start over after the zero-age hold */
@@ -1102,6 +1171,13 @@ static void sand_orig_one(const struct sand_key *k, const uint8_t *body,
 		memcpy(d + SAND_REC_HDR_LEN, body, blen);
 	sand_put16(d + 14, sand_rec_cksum(d, len));
 
+	{
+		struct sand_rec *prev = sand_rec_lookup(k);
+
+		urgent = prev && prev->data && !prev->placeholder &&
+			 sand_rec_usable(prev) &&
+			 sand_rec_bad_news(prev->data, prev->len, d, len);
+	}
 	r = sand_rec_install(d, len);
 	r->refresh_at = r->rcvd + (lifetime / 2) -
 			(lifetime ? frr_weak_random() % (lifetime / 10 + 1) : 0);
@@ -1109,7 +1185,9 @@ static void sand_orig_one(const struct sand_key *k, const uint8_t *body,
 	SAND_DBG(SAND_DEBUG_FLOOD, "originate %s/%u seq %u%s",
 		 sand_rec_type2str(k->type), k->frag, seq,
 		 purge ? " (purge)" : "");
-	sand_flood_all(k);
+	sand_flood_all(k, urgent);
+	if (urgent)
+		sand_spf_schedule_urgent();
 }
 
 void sand_originate_now(void)
@@ -1195,9 +1273,18 @@ static void sand_orig_timer(struct event *t)
 	sand_originate_now();
 }
 
+void sand_schedule_orig_urgent(void)
+{
+	if (!sand || !sand->running || sand->stopping)
+		return;
+	/* skip the origination delay; the minimum interval still applies
+	 * inside sand_originate_now() */
+	sand_originate_now();
+}
+
 void sand_schedule_orig(void)
 {
-	if (!sand || !sand->running)
+	if (!sand || !sand->running || sand->stopping)
 		return;
 	if (sand->t_orig)
 		return;

@@ -42,6 +42,7 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 | `sand cost (1-65535)` | interface | Cost of links heard on this interface (default 10) |
 | `sand hello-interval (1-6553)` | interface | Default 10 s |
 | `sand hold-time (3-6553)` | interface | Default 40 s |
+| `sand recovery-time (0-3600)` | interface | Seconds a link heard here must be loss-free before its metric is lowered again (default 30; 0 lowers at once) |
 | `show sand [interface\|neighbor\|database [detail]\|topology\|route\|redistribute] [json]` | view | State |
 | `debug sand <packet\|flood\|spf\|zebra\|events\|multicast\|all>` | enable/config | Debugging |
 
@@ -52,6 +53,14 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 - Next hops over one-way links never answer ARP or ND, so sandd installs
   permanent neighbor entries from the Interface records it learns and marks
   next hops `onlink`. Routes appear in the kernel as `proto 199`.
+- Dead links are noticed early: every missed Hello multiplies the link's
+  metric (x2, x3, ...) and the increase is flooded at once, so traffic
+  moves off a failing link before its hold time runs out. Metrics come
+  back down only after `sand recovery-time` seconds without loss, in one
+  update. Lost links, metric increases and withdrawals skip the
+  origination and flood delays and trigger route computation within
+  0.2 s. An interface leaving SAND sends a goodbye (Hello with hold time
+  0) so its listeners drop the link immediately.
 - Host routes to every remote SAND interface's IPv4 address are installed
   so that replies take the return path instead of the connected route.
 - Redistributed routes carry metric 0 unless `metric` or a route-map
@@ -140,7 +149,7 @@ Topotests (run as root from `tests/topotests`):
 
 ```
 python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute \
-    sand_mcast_unidir_ring sand_mcast_dense
+    sand_mcast_unidir_ring sand_mcast_dense sand_link_failure
 ```
 
 - `sand_unidir_ring`: a ring of three one-way links. Convergence, routes
@@ -148,6 +157,8 @@ python3 -m pytest -v sand_unidir_ring sand_mixed_mesh sand_redistribute \
   crash, emissions control and duplicate router IDs.
 - `sand_mixed_mesh`: five routers, one-way and two-way links. ECMP over
   one-way paths, failover, and partition and heal.
+- `sand_link_failure`: goodbye, missed-Hello metric penalty, recovery
+  time, and quiet behaviour on a flapping link.
 - `sand_redistribute`: BGP and OSPF neighbors around a one-way SAND ring.
   Redistribution in both directions, metrics, route-maps and prefix-lists,
   the prefix limit, and withdrawal.

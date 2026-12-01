@@ -51,6 +51,7 @@ static int sand_if_new_hook(struct interface *ifp)
 	sif->hello_interval = SAND_DEFAULT_HELLO;
 	sif->hold_time = SAND_DEFAULT_HOLD;
 	sif->cap_sock = -1;
+	sif->recovery_time = SAND_DEFAULT_RECOVERY;
 	ifp->info = sif;
 	return 0;
 }
@@ -194,6 +195,11 @@ void sand_if_trigger_summary_all(void)
 /* Heard links                                                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Metric of a heard link right now: interface cost scaled by the measured
+ * delivery ratio, then multiplied by (1 + consecutive missed hellos), so
+ * every hello that fails to arrive makes the link look worse (5.4).
+ */
 uint16_t sand_nbr_metric(struct sand_nbr *n)
 {
 	uint64_t m;
@@ -202,11 +208,101 @@ uint16_t sand_nbr_metric(struct sand_nbr *n)
 	if (ratio < SAND_RATIO_ONE / 100)
 		ratio = SAND_RATIO_ONE / 100;
 	m = (uint64_t)n->sif->cost * SAND_RATIO_ONE / ratio;
+	m *= 1 + n->misses;
 	if (m > SAND_METRIC_MAX)
 		m = SAND_METRIC_MAX;
 	if (m < 1)
 		m = 1;
 	return m;
+}
+
+/* Has the link been clean (no missed hello, no sequence gap) for the
+ * interface's recovery time? */
+static bool sand_nbr_recovered(struct sand_nbr *n)
+{
+	return !n->last_loss ||
+	       monotime(NULL) - n->last_loss >= n->sif->recovery_time;
+}
+
+long sand_nbr_recovery_left(struct sand_nbr *n)
+{
+	long left;
+
+	if (!n->last_loss)
+		return 0;
+	left = (long)n->sif->recovery_time - (monotime(NULL) - n->last_loss);
+	return left > 0 ? left : 0;
+}
+
+const char *sand_nbr_state(struct sand_nbr *n)
+{
+	if (n->misses)
+		return "degraded";
+	if (!sand_nbr_recovered(n))
+		return "recovering";
+	return "stable";
+}
+
+/*
+ * The metric to put in our Router record.  Increases go out at once;
+ * decreases wait until the link has been clean for the recovery time, so
+ * a flapping link does not flood a stream of up-and-down metrics.
+ */
+uint16_t sand_nbr_adv_metric(struct sand_nbr *n)
+{
+	uint16_t m = sand_nbr_metric(n);
+
+	if (!n->adv_metric || m >= n->adv_metric || sand_nbr_recovered(n))
+		return m;
+	return n->adv_metric;
+}
+
+static void sand_nbr_evaluate(struct sand_nbr *n);
+
+static void sand_nbr_recover_timer(struct event *t)
+{
+	sand_nbr_evaluate(EVENT_ARG(t));
+}
+
+/* Decide whether the current metric is worth a new Router record */
+static void sand_nbr_evaluate(struct sand_nbr *n)
+{
+	uint16_t m, adv = n->adv_metric;
+
+	/*
+	 * Clean for the whole recovery time: the link is back to normal.
+	 * Forget the loss history, so the metric returns to the clean value
+	 * in one step instead of creeping back (and then sticking under the
+	 * change threshold).  A link still losing packets never gets here.
+	 */
+	if (n->last_loss && !n->misses && n->sif->recovery_time &&
+	    sand_nbr_recovered(n)) {
+		n->ratio = SAND_RATIO_ONE;
+		n->last_loss = 0;
+	}
+
+	m = sand_nbr_metric(n);
+	if (!adv)
+		return;
+	if (m > adv && (uint32_t)(m - adv) * 100 >=
+			       (uint32_t)adv * SAND_METRIC_THRESH_PCT) {
+		/* worse: bad news travels fast */
+		sand_schedule_orig_urgent();
+		return;
+	}
+	if (m < adv &&
+	    ((uint32_t)(adv - m) * 100 >= (uint32_t)adv * SAND_METRIC_THRESH_PCT ||
+	     (n->ratio == SAND_RATIO_ONE && !n->misses))) {
+		long left = sand_nbr_recovery_left(n);
+
+		if (!left) {
+			sand_schedule_orig();
+			return;
+		}
+		event_cancel(&n->t_recover);
+		event_add_timer(master, sand_nbr_recover_timer, n, left + 1,
+				&n->t_recover);
+	}
 }
 
 static void sand_nbr_free(struct sand_if *sif, struct sand_nbr *n)
@@ -219,6 +315,8 @@ static void sand_nbr_free(struct sand_if *sif, struct sand_nbr *n)
 			break;
 		}
 	event_cancel(&n->t_expire);
+	event_cancel(&n->t_miss);
+	event_cancel(&n->t_recover);
 	XFREE(MTYPE_SAND_NBR, n);
 }
 
@@ -232,7 +330,7 @@ static void sand_nbr_expire(struct event *t)
 		  sand_rid2str(n->rid, buf, sizeof(buf)), n->ifidx,
 		  sif->ifp->name);
 	sand_nbr_free(sif, n);
-	sand_schedule_orig();
+	sand_schedule_orig_urgent();
 }
 
 static void sand_nbr_rearm(struct sand_nbr *n)
@@ -241,6 +339,33 @@ static void sand_nbr_rearm(struct sand_nbr *n)
 
 	event_cancel(&n->t_expire);
 	event_add_timer(master, sand_nbr_expire, n, hold, &n->t_expire);
+}
+
+static void sand_nbr_arm_miss(struct sand_nbr *n);
+
+/* A hello was due and nothing at all arrived from this sender */
+static void sand_nbr_miss(struct event *t)
+{
+	struct sand_nbr *n = EVENT_ARG(t);
+	char buf[INET_ADDRSTRLEN];
+
+	n->misses++;
+	n->last_loss = monotime(NULL);
+	SAND_DBG(SAND_DEBUG_EVENTS, "missed hello %u from %s/%u on %s",
+		 n->misses, sand_rid2str(n->rid, buf, sizeof(buf)), n->ifidx,
+		 n->sif->ifp->name);
+	sand_nbr_arm_miss(n);
+	sand_nbr_evaluate(n);
+}
+
+static void sand_nbr_arm_miss(struct sand_nbr *n)
+{
+	unsigned long ms = n->hello_ds ? n->hello_ds * 100UL
+				       : n->sif->hello_interval * 1000UL;
+
+	ms = ms * (100 + SAND_MISS_SLACK_PCT) / 100;
+	event_cancel(&n->t_miss);
+	event_add_timer_msec(master, sand_nbr_miss, n, ms, &n->t_miss);
 }
 
 static struct sand_nbr *sand_nbr_find(struct sand_if *sif, uint32_t rid,
@@ -270,11 +395,11 @@ void sand_if_heard(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
 		n->next = sif->nbrs;
 		sif->nbrs = n;
 		n->last_heard = monotime(NULL);
-		n->adv_metric = sand_nbr_metric(n);
 		zlog_info("SAND: new link %s/%u -> %s",
 			  sand_rid2str(rid, buf, sizeof(buf)), ifidx,
 			  sif->ifp->name);
 		sand_nbr_rearm(n);
+		sand_nbr_arm_miss(n);
 		sand_schedule_orig();
 		return;
 	}
@@ -286,33 +411,37 @@ void sand_if_heard(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
 			uint32_t sample = SAND_RATIO_ONE / gap;
 
 			n->ratio = n->ratio - n->ratio / 8 + sample / 8;
+			if (gap > 1)
+				n->last_loss = monotime(NULL);
 		}
 		/* gap 0: duplicate; huge gap: sender restarted, skip */
 		if (gap != 0)
 			n->last_pkt_seq = pkt_seq;
 	}
+	n->misses = 0;
 	n->last_heard = monotime(NULL);
 	sand_nbr_rearm(n);
-
-	{
-		uint16_t m = sand_nbr_metric(n);
-		uint32_t diff = m > n->adv_metric ? m - n->adv_metric
-						  : n->adv_metric - m;
-
-		if (diff * 100 >= (uint32_t)n->adv_metric *
-					  SAND_METRIC_THRESH_PCT)
-			sand_schedule_orig();
-	}
+	sand_nbr_arm_miss(n);
+	sand_nbr_evaluate(n);
 }
 
 void sand_if_hello_rx(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
-		      uint32_t boot_id, uint16_t hold_ds)
+		      uint32_t boot_id, uint16_t hello_ds, uint16_t hold_ds)
 {
 	struct sand_nbr *n = sand_nbr_find(sif, rid, ifidx);
 	char buf[INET_ADDRSTRLEN];
 
 	if (!n)
 		return;
+	if (hold_ds == 0) {
+		/* Goodbye: the sender is leaving this interface (5.3) */
+		zlog_info("SAND: link %s/%u -> %s closed by sender",
+			  sand_rid2str(rid, buf, sizeof(buf)), ifidx,
+			  sif->ifp->name);
+		sand_nbr_free(sif, n);
+		sand_schedule_orig_urgent();
+		return;
+	}
 	if (n->boot_id && n->boot_id != boot_id) {
 		zlog_info("SAND: %s restarted (boot id %u -> %u)",
 			  sand_rid2str(rid, buf, sizeof(buf)), n->boot_id,
@@ -324,10 +453,12 @@ void sand_if_hello_rx(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
 		sand_if_trigger_summary_all();
 	}
 	n->boot_id = boot_id;
+	n->hello_ds = hello_ds;
 	n->hold = (hold_ds + 9) / 10;
 	if (n->hold < 3)
 		n->hold = 3;
 	sand_nbr_rearm(n);
+	sand_nbr_arm_miss(n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -369,10 +500,16 @@ static void sand_if_start(struct sand_if *sif)
 void sand_if_stop(struct sand_if *sif)
 {
 	struct sand_fq *q, *qn;
+	bool had_links;
 
 	if (!sif->running)
 		return;
 	zlog_info("SAND: interface %s down", sif->ifp->name);
+	/* tell whoever hears us to drop the link now, not after hold time;
+	 * if the interface is already down this just fails quietly */
+	if (sand && sand->running && !sand->silent)
+		sand_send_goodbye(sif);
+	had_links = sif->nbrs != NULL;
 	sif->running = false;
 	sand_mcast_if_stop(sif);
 	sand_if_group(sif, false);
@@ -386,6 +523,8 @@ void sand_if_stop(struct sand_if *sif)
 		XFREE(MTYPE_SAND_FQ, q);
 	}
 	sif->fq_head = sif->fq_tail = NULL;
+	if (had_links)
+		sand_schedule_orig_urgent();
 }
 
 /* Re-evaluate one interface after a config, state or address change */
@@ -481,7 +620,8 @@ int sand_if_config_write(struct vty *vty)
 			continue;
 		any = sif->enabled || sif->cost != SAND_DEFAULT_COST ||
 		      sif->hello_interval != SAND_DEFAULT_HELLO ||
-		      sif->hold_time != SAND_DEFAULT_HOLD || ifp->desc;
+		      sif->hold_time != SAND_DEFAULT_HOLD ||
+		      sif->recovery_time != SAND_DEFAULT_RECOVERY || ifp->desc;
 		if (!any)
 			continue;
 		if_vty_config_start(vty, ifp);
@@ -496,6 +636,9 @@ int sand_if_config_write(struct vty *vty)
 				sif->hello_interval);
 		if (sif->hold_time != SAND_DEFAULT_HOLD)
 			vty_out(vty, " sand hold-time %u\n", sif->hold_time);
+		if (sif->recovery_time != SAND_DEFAULT_RECOVERY)
+			vty_out(vty, " sand recovery-time %u\n",
+				sif->recovery_time);
 		if_vty_config_end(vty);
 		write++;
 	}
@@ -506,12 +649,19 @@ int sand_if_config_write(struct vty *vty)
 /* Flood queue storage helpers live here to share the MTYPE            */
 /* ------------------------------------------------------------------ */
 
-void sand_flood_queue(struct sand_if *sif, const struct sand_key *k)
+void sand_flood_queue(struct sand_if *sif, const struct sand_key *k,
+		      bool urgent)
 {
 	struct sand_fq *q;
 
 	if (!sif->running)
 		return;
+	/* Bad news is sent now; the flood delay only batches good news */
+	if (urgent && (!sif->t_flood || event_timer_remain_msec(sif->t_flood))) {
+		event_cancel(&sif->t_flood);
+		event_add_timer_msec(master, sand_flood_run, sif, 0,
+				     &sif->t_flood);
+	}
 	for (q = sif->fq_head; q; q = q->next)
 		if (!sand_key_cmp(&q->key, k))
 			return;
