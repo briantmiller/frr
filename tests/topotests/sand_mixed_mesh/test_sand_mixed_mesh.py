@@ -47,6 +47,7 @@ ROUTERS = ["r1", "r2", "r3", "r4", "r5"]
 LOOPBACK = {r: "10.255.0.{}".format(r[1:]) for r in ROUTERS}
 LOOPBACK6 = {r: "2001:db8:ff::{}".format(r[1:]) for r in ROUTERS}
 HOLD = 4
+RECOVERY = 30  # default sand recovery-time
 
 # every link, as (a, b); one-way ones only carry a -> b
 LINKS = [
@@ -210,7 +211,11 @@ def test_sand_failover():
         nh = nexthops(r1, "10.255.0.4/32")
         return None if nh == ["r1-r2", "r1-r3"] else "next hops {}".format(nh)
 
-    assert sand.wait_for(two_paths, count=60) is None, "ECMP not restored"
+    # r4 holds the raised metric of r2 -> r4 until the link has been clean
+    # for the default recovery time (30 s), so allow for that
+    assert (
+        sand.wait_for(two_paths, count=(RECOVERY + 15) * 2) is None
+    ), "ECMP not restored"
 
 
 def test_sand_partition_and_heal():
