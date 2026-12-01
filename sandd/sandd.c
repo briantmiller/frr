@@ -101,6 +101,7 @@ void sand_stop(bool purge)
 	if (!sand->running)
 		return;
 	zlog_notice("SAND: stopping%s", purge ? ", withdrawing records" : "");
+	sand->stopping = true;
 	if (purge && !sand->silent)
 		sand_purge_own();
 
@@ -117,6 +118,7 @@ void sand_stop(bool purge)
 	sand_lsdb_flush();
 	sand_sock_close();
 	sand->running = false;
+	sand->stopping = false;
 	sand->rid = 0;
 }
 

@@ -632,6 +632,28 @@ void sand_spf_schedule(void)
 	event_add_timer_msec(master, sand_spf_timer, NULL, delay, &sand->t_spf);
 }
 
+/* Bad news: recompute soon, at most every SAND_SPF_URGENT_HOLD_MSEC */
+void sand_spf_schedule_urgent(void)
+{
+	struct timeval tv;
+	long now, since, delay;
+
+	if (!sand || !sand->running)
+		return;
+	monotime(&tv);
+	now = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+	since = now - sand->last_spf_msec;
+	delay = since >= SAND_SPF_URGENT_HOLD_MSEC
+			? 0
+			: SAND_SPF_URGENT_HOLD_MSEC - since;
+	if (sand->t_spf) {
+		if ((long)event_timer_remain_msec(sand->t_spf) <= delay)
+			return;
+		event_cancel(&sand->t_spf);
+	}
+	event_add_timer_msec(master, sand_spf_timer, NULL, delay, &sand->t_spf);
+}
+
 /* Withdraw everything (shutdown) */
 void sand_routes_flush(void)
 {

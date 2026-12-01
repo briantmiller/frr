@@ -81,6 +81,9 @@ DECLARE_MGROUP(SANDD);
 #define SAND_REQ_CACHE		   256
 #define SAND_MAX_ECMP		   8
 #define SAND_METRIC_THRESH_PCT	   25
+#define SAND_DEFAULT_RECOVERY	   30	/* clean seconds before metric drops */
+#define SAND_MISS_SLACK_PCT	   25	/* allowance for sender's hello jitter */
+#define SAND_SPF_URGENT_HOLD_MSEC  200	/* bad news: recompute within this */
 #define SAND_DUPRID_LIMIT	   3
 #define SAND_DUPRID_WINDOW	   300
 #define SAND_MAX_IFACES		   256
@@ -146,9 +149,14 @@ struct sand_nbr {
 	uint32_t last_pkt_seq;
 	uint32_t ratio; /* delivery ratio, SAND_RATIO_ONE = 100% */
 	uint16_t hold;	/* sender's hold time, seconds */
-	uint16_t adv_metric;
+	uint16_t adv_metric;  /* metric in our current Router record */
+	uint16_t hello_ds;    /* sender's hello interval, 0.1 s units */
+	uint16_t misses;      /* consecutive hellos not received */
 	time_t last_heard;
+	time_t last_loss;     /* last missed hello or sequence gap */
 	struct event *t_expire;
+	struct event *t_miss;	 /* next hello is due */
+	struct event *t_recover; /* recovery time ends */
 	struct sand_if *sif;
 };
 
@@ -166,6 +174,7 @@ struct sand_if {
 	uint16_t cost;
 	uint16_t hello_interval;
 	uint16_t hold_time;
+	uint16_t recovery_time; /* seconds clean before a metric may drop */
 
 	struct in_addr ipv4;
 	struct in6_addr ipv6ll;
@@ -305,6 +314,7 @@ struct sand_reqcache {
 
 struct sand {
 	bool configured; /* "router sand" present */
+	bool stopping;	 /* sand_stop() in progress: originate nothing */
 	bool running;	 /* started (configured and has a router-id) */
 	bool silent_announcing;
 	uint32_t rid;
@@ -400,7 +410,11 @@ extern void sand_sock_close(void);
 extern void sand_if_heard(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
 			  uint32_t pkt_seq);
 extern void sand_if_hello_rx(struct sand_if *sif, uint32_t rid, uint16_t ifidx,
-			     uint32_t boot_id, uint16_t hold_ds);
+			     uint32_t boot_id, uint16_t hello_ds,
+			     uint16_t hold_ds);
+extern uint16_t sand_nbr_adv_metric(struct sand_nbr *n);
+extern const char *sand_nbr_state(struct sand_nbr *n);
+extern long sand_nbr_recovery_left(struct sand_nbr *n);
 extern void sand_if_trigger_summary(struct sand_if *sif);
 extern void sand_if_trigger_summary_all(void);
 extern uint16_t sand_nbr_metric(struct sand_nbr *n);
@@ -412,6 +426,7 @@ extern void sand_pkt_read(struct event *t);
 extern int sand_pkt_send(struct sand_if *sif, uint8_t type,
 			 const uint8_t *body, size_t blen);
 extern void sand_send_hello(struct sand_if *sif);
+extern void sand_send_goodbye(struct sand_if *sif);
 extern size_t sand_if_payload_max(struct sand_if *sif);
 extern void sand_put16(uint8_t *p, uint16_t v);
 extern void sand_put32(uint8_t *p, uint32_t v);
@@ -434,14 +449,17 @@ extern void sand_rx_summary(struct sand_if *sif, uint32_t sender,
 extern void sand_rx_request(struct sand_if *sif, uint32_t sender,
 			    const uint8_t *body, size_t len);
 extern void sand_send_summary(struct sand_if *sif);
-extern void sand_flood_queue(struct sand_if *sif, const struct sand_key *k);
-extern void sand_flood_all(const struct sand_key *k);
-extern void sand_flood_except(const struct sand_key *k, uint32_t from);
+extern void sand_flood_queue(struct sand_if *sif, const struct sand_key *k,
+			     bool urgent);
+extern void sand_flood_all(const struct sand_key *k, bool urgent);
+extern void sand_flood_except(const struct sand_key *k, uint32_t from,
+			      bool urgent);
 extern void sand_flood_run(struct event *t);
 extern void sand_flood_flush_all(void);
 extern void sand_send_request(uint32_t target, const uint8_t *entries,
 			      size_t n_entries);
 extern void sand_schedule_orig(void);
+extern void sand_schedule_orig_urgent(void);
 extern void sand_originate_now(void);
 extern void sand_purge_own(void);
 extern uint32_t sand_lsdb_digest(void);
@@ -450,6 +468,7 @@ extern const char *sand_rec_type2str(uint8_t type);
 
 /* sand_spf.c - route computation */
 extern void sand_spf_schedule(void);
+extern void sand_spf_schedule_urgent(void);
 extern void sand_spf_run(void);
 extern struct sand_spf_node *sand_spf_lookup(uint32_t rid);
 extern void sand_routes_flush(void);
