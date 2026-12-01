@@ -127,15 +127,26 @@ int sand_pkt_send(struct sand_if *sif, uint8_t type, const uint8_t *body,
 	return 0;
 }
 
-void sand_send_hello(struct sand_if *sif)
+static void sand_send_hello_hold(struct sand_if *sif, uint16_t hold_ds)
 {
 	uint8_t b[SAND_HELLO_LEN];
 
 	sand_put32(b, sand->boot_id);
 	sand_put16(b + 4, sif->hello_interval * 10);
-	sand_put16(b + 6, sif->hold_time * 10);
+	sand_put16(b + 6, hold_ds);
 	sand_put32(b + 8, sand_lsdb_digest());
 	sand_pkt_send(sif, SAND_PKT_HELLO, b, sizeof(b));
+}
+
+void sand_send_hello(struct sand_if *sif)
+{
+	sand_send_hello_hold(sif, sif->hold_time * 10);
+}
+
+/* Hold time 0: "I am leaving this interface, drop the link now" (5.3) */
+void sand_send_goodbye(struct sand_if *sif)
+{
+	sand_send_hello_hold(sif, 0);
 }
 
 static void sand_pkt_dispatch(struct sand_if *sif, const uint8_t *buf,
@@ -200,6 +211,7 @@ static void sand_pkt_dispatch(struct sand_if *sif, const uint8_t *buf,
 		if (blen >= SAND_HELLO_LEN)
 			sand_if_hello_rx(sif, sender, sifidx,
 					 sand_get32(body),
+					 sand_get16(body + 4),
 					 sand_get16(body + 6));
 		break;
 	case SAND_PKT_UPDATE:
