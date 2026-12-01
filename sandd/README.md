@@ -42,6 +42,7 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 | `sand cost (1-65535)` | interface | Cost of links heard on this interface (default 10) |
 | `sand hello-interval (1-6553)` | interface | Default 10 s |
 | `sand hold-time (3-6553)` | interface | Default 40 s |
+| `sand miss-penalty <percent (1-10000)\|add (1-65535)\|exponential (2-16)>` | interface | How much each missed Hello raises a link's metric: a percentage of the clean metric (default 100), a fixed amount, or a factor |
 | `sand recovery-time (0-3600)` | interface | Seconds a link heard here must be loss-free before its metric is lowered again (default 30; 0 lowers at once) |
 | `show sand [interface\|neighbor\|database [detail]\|topology\|route\|redistribute] [json]` | view | State |
 | `debug sand <packet\|flood\|spf\|zebra\|events\|all>` | enable/config | Debugging |
@@ -53,8 +54,9 @@ Enable it in `/etc/frr/daemons` with `sandd=yes`. sandd needs zebra.
 - Next hops over one-way links never answer ARP or ND, so sandd installs
   permanent neighbor entries from the Interface records it learns and marks
   next hops `onlink`. Routes appear in the kernel as `proto 199`.
-- Dead links are noticed early: every missed Hello multiplies the link's
-  metric (x2, x3, ...) and the increase is flooded at once, so traffic
+- Dead links are noticed early: every missed Hello raises the link's
+  metric (by default x2, x3, ...; see `sand miss-penalty`) and the
+  increase is flooded at once, so traffic
   moves off a failing link before its hold time runs out. Metrics come
   back down only after `sand recovery-time` seconds without loss, in one
   update. Lost links, metric increases and withdrawals skip the

@@ -51,6 +51,8 @@ static int sand_if_new_hook(struct interface *ifp)
 	sif->hello_interval = SAND_DEFAULT_HELLO;
 	sif->hold_time = SAND_DEFAULT_HOLD;
 	sif->recovery_time = SAND_DEFAULT_RECOVERY;
+	sif->miss_mode = SAND_DEFAULT_MISS_MODE;
+	sif->miss_value = SAND_DEFAULT_MISS_VALUE;
 	ifp->info = sif;
 	return 0;
 }
@@ -196,8 +198,9 @@ void sand_if_trigger_summary_all(void)
 
 /*
  * Metric of a heard link right now: interface cost scaled by the measured
- * delivery ratio, then multiplied by (1 + consecutive missed hellos), so
- * every hello that fails to arrive makes the link look worse (5.4).
+ * delivery ratio, then raised for every consecutive missed hello by the
+ * interface's miss penalty (5.4).  The default (+100% per miss) doubles,
+ * then triples the metric.
  */
 uint16_t sand_nbr_metric(struct sand_nbr *n)
 {
@@ -207,7 +210,23 @@ uint16_t sand_nbr_metric(struct sand_nbr *n)
 	if (ratio < SAND_RATIO_ONE / 100)
 		ratio = SAND_RATIO_ONE / 100;
 	m = (uint64_t)n->sif->cost * SAND_RATIO_ONE / ratio;
-	m *= 1 + n->misses;
+	if (n->misses) {
+		uint16_t v = n->sif->miss_value;
+		uint16_t i;
+
+		switch (n->sif->miss_mode) {
+		case SAND_MISS_PERCENT:
+			m = m * (100 + (uint64_t)v * n->misses) / 100;
+			break;
+		case SAND_MISS_ADD:
+			m += (uint64_t)v * n->misses;
+			break;
+		case SAND_MISS_EXPONENTIAL:
+			for (i = 0; i < n->misses && m < SAND_METRIC_MAX; i++)
+				m *= v;
+			break;
+		}
+	}
 	if (m > SAND_METRIC_MAX)
 		m = SAND_METRIC_MAX;
 	if (m < 1)
@@ -618,7 +637,9 @@ int sand_if_config_write(struct vty *vty)
 		any = sif->enabled || sif->cost != SAND_DEFAULT_COST ||
 		      sif->hello_interval != SAND_DEFAULT_HELLO ||
 		      sif->hold_time != SAND_DEFAULT_HOLD ||
-		      sif->recovery_time != SAND_DEFAULT_RECOVERY || ifp->desc;
+		      sif->recovery_time != SAND_DEFAULT_RECOVERY ||
+		      sif->miss_mode != SAND_DEFAULT_MISS_MODE ||
+		      sif->miss_value != SAND_DEFAULT_MISS_VALUE || ifp->desc;
 		if (!any)
 			continue;
 		if_vty_config_start(vty, ifp);
@@ -636,6 +657,14 @@ int sand_if_config_write(struct vty *vty)
 		if (sif->recovery_time != SAND_DEFAULT_RECOVERY)
 			vty_out(vty, " sand recovery-time %u\n",
 				sif->recovery_time);
+		if (sif->miss_mode != SAND_DEFAULT_MISS_MODE ||
+		    sif->miss_value != SAND_DEFAULT_MISS_VALUE)
+			vty_out(vty, " sand miss-penalty %s %u\n",
+				sif->miss_mode == SAND_MISS_ADD ? "add"
+				: sif->miss_mode == SAND_MISS_EXPONENTIAL
+					? "exponential"
+					: "percent",
+				sif->miss_value);
 		if_vty_config_end(vty);
 		write++;
 	}

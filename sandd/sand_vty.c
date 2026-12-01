@@ -409,6 +409,53 @@ DEFUN (no_sand_if_hold,
 	return CMD_SUCCESS;
 }
 
+DEFUN (sand_if_miss_penalty,
+       sand_if_miss_penalty_cmd,
+       "sand miss-penalty <percent (1-10000)|add (1-65535)|exponential (2-16)>",
+       "SAND interface settings\n"
+       "How much a link's metric grows with each missed hello\n"
+       "Add this percentage of the link's clean metric per miss (default 100)\n"
+       "Percent\n"
+       "Add this much to the metric per miss\n"
+       "Metric units\n"
+       "Multiply the metric by this factor per miss\n"
+       "Factor\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct sand_if *sif = ifp->info;
+	const char *mode = argv[2]->text;
+
+	if (strmatch(mode, "add"))
+		sif->miss_mode = SAND_MISS_ADD;
+	else if (strmatch(mode, "exponential"))
+		sif->miss_mode = SAND_MISS_EXPONENTIAL;
+	else
+		sif->miss_mode = SAND_MISS_PERCENT;
+	sif->miss_value = strtoul(argv[3]->arg, NULL, 10);
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_sand_if_miss_penalty,
+       no_sand_if_miss_penalty_cmd,
+       "no sand miss-penalty [<percent (1-10000)|add (1-65535)|exponential (2-16)>]",
+       NO_STR
+       "SAND interface settings\n"
+       "How much a link's metric grows with each missed hello\n"
+       "Add this percentage of the link's clean metric per miss\n"
+       "Percent\n"
+       "Add this much to the metric per miss\n"
+       "Metric units\n"
+       "Multiply the metric by this factor per miss\n"
+       "Factor\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct sand_if *sif = ifp->info;
+
+	sif->miss_mode = SAND_DEFAULT_MISS_MODE;
+	sif->miss_value = SAND_DEFAULT_MISS_VALUE;
+	return CMD_SUCCESS;
+}
+
 DEFUN (sand_if_recovery,
        sand_if_recovery_cmd,
        "sand recovery-time (0-3600)",
@@ -553,6 +600,15 @@ DEFUN (show_sand_interface,
 			json_object_int_add(j, "holdTime", sif->hold_time);
 			json_object_int_add(j, "recoveryTime",
 					    sif->recovery_time);
+			json_object_string_add(j, "missPenaltyMode",
+					       sif->miss_mode == SAND_MISS_ADD
+						       ? "add"
+					       : sif->miss_mode ==
+							       SAND_MISS_EXPONENTIAL
+						       ? "exponential"
+						       : "percent");
+			json_object_int_add(j, "missPenaltyValue",
+					    sif->miss_value);
 			json_object_int_add(j, "listeners",
 					    sif->n_listeners == 0xff
 						    ? SAND_MAX_ECMP + 1
@@ -1105,6 +1161,8 @@ void sand_vty_init(void)
 	install_element(INTERFACE_NODE, &sand_if_hold_cmd);
 	install_element(INTERFACE_NODE, &no_sand_if_hold_cmd);
 	install_element(INTERFACE_NODE, &sand_if_recovery_cmd);
+	install_element(INTERFACE_NODE, &sand_if_miss_penalty_cmd);
+	install_element(INTERFACE_NODE, &no_sand_if_miss_penalty_cmd);
 	install_element(INTERFACE_NODE, &no_sand_if_recovery_cmd);
 
 	install_element(VIEW_NODE, &show_sand_cmd);
