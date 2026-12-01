@@ -86,6 +86,15 @@ DECLARE_MGROUP(SANDD);
 #define SAND_METRIC_THRESH_PCT	   25
 #define SAND_DEFAULT_RECOVERY	   30	/* clean seconds before metric drops */
 #define SAND_MISS_SLACK_PCT	   25	/* allowance for sender's hello jitter */
+
+/* How a link's metric grows with each missed hello (5.4) */
+enum sand_miss_mode {
+	SAND_MISS_PERCENT,     /* + value% of the clean metric per miss */
+	SAND_MISS_ADD,	       /* + value per miss */
+	SAND_MISS_EXPONENTIAL, /* x value per miss */
+};
+#define SAND_DEFAULT_MISS_MODE	SAND_MISS_PERCENT
+#define SAND_DEFAULT_MISS_VALUE 100
 #define SAND_SPF_URGENT_HOLD_MSEC  200	/* bad news: recompute within this */
 #define SAND_DUPRID_LIMIT	   3
 #define SAND_DUPRID_WINDOW	   300
@@ -178,6 +187,8 @@ struct sand_if {
 	uint16_t hello_interval;
 	uint16_t hold_time;
 	uint16_t recovery_time; /* seconds clean before a metric may drop */
+	enum sand_miss_mode miss_mode;
+	uint16_t miss_value;
 
 	struct in_addr ipv4;
 	struct in6_addr ipv6ll;

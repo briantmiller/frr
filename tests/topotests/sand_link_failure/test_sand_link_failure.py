@@ -23,6 +23,8 @@
 #   early
 # - recovery time: the metric comes back down only after the link has been
 #   loss-free for that long, and never while losses continue
+# - miss penalty: percent, add and exponential modes each raise the metric
+#   by the configured amount on a missed hello
 #
 
 import os
@@ -278,6 +280,61 @@ def test_flapping_is_quiet():
 
     # after it settles, one more update brings it back to normal
     assert wait_nexthops(r1, BOTH, RECOVERY + 10) is not None, "never settled"
+
+
+def wait_clean(tgen):
+    "Wait until r1 -> r2 is stable again and advertised at its clean metric"
+
+    def check():
+        link = r2_link_from_r1(tgen)
+        m = r2_flooded_metric(tgen)
+        if link and link["state"] == "stable" and m == 10:
+            return None
+        return "state {}, metric {}".format(link and link["state"], m)
+
+    return sand.wait_for(check, count=(RECOVERY + 15) * 2)
+
+
+def metric_after_one_miss(tgen):
+    "Silence r1 -> r2 until r2 misses a hello; return the metric it floods"
+    r1 = tgen.gears["r1"]
+    sand.block_tx(r1, "r1-r2")
+    got = None
+    t0 = time.time()
+    while time.time() - t0 < 3:
+        m = r2_flooded_metric(tgen)
+        if m is not None and m > 10:
+            got = m
+            break
+        time.sleep(0.05)
+    sand.unblock_tx(r1, "r1-r2")
+    return got
+
+
+def test_miss_penalty_modes():
+    "The miss penalty decides how far one missed hello raises the metric"
+    tgen = skip_on_failure()
+    r2 = tgen.gears["r2"]
+
+    # clean metric 10; one missed hello under each setting
+    cases = [
+        ("no sand miss-penalty", 20),  # default: +100% per miss
+        ("sand miss-penalty percent 50", 15),
+        ("sand miss-penalty add 25", 35),
+        ("sand miss-penalty exponential 4", 40),
+    ]
+    try:
+        for cmd, want in cases:
+            r2.vtysh_multicmd("configure terminal\ninterface r2-r1\n{}\n".format(cmd))
+            assert wait_clean(tgen) is None, "link not clean before: " + cmd
+            got = metric_after_one_miss(tgen)
+            logger.info("%s: one missed hello -> metric %s", cmd, got)
+            assert got == want, "{}: metric {} after one miss, want {}".format(
+                cmd, got, want
+            )
+    finally:
+        r2.vtysh_multicmd("configure terminal\ninterface r2-r1\nno sand miss-penalty\n")
+    assert wait_clean(tgen) is None
 
 
 def test_memory_leak():
