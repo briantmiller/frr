@@ -1044,6 +1044,33 @@ again. When only rates, ceilings or priorities change, e.g. after ``qos
 bandwidth`` was modified, the existing HTB classes are updated in place
 without disturbing traffic.
 
+.. clicmd:: show qos [summary] [json]
+
+   One line per interface with QoS configured: the output service-policy,
+   the QoS bandwidth and where it comes from (``static``, ``ospf``,
+   ``nhrp``, ``default``, ``intf`` for the interface bandwidth or ``link``
+   for the link speed), and totals over the policy's leaf classes:
+
+   - ``Current`` and ``Pps``: the current rate, from the kernel's rate
+     estimators (about a 4 second average),
+   - ``Util``: the current rate as a share of the QoS bandwidth,
+   - ``Drops``: packets dropped since the policy was installed,
+   - ``Backlog``: bytes queued now.
+
+   An interface whose policy could not be installed shows ``not installed``
+   instead (``show qos interface`` gives the reason). ``show qos`` alone
+   shows the summary. The JSON output also has packet, byte and overlimit
+   counters and the backlog in packets.
+
+   .. code-block:: frr
+
+      router# show qos
+      Interface   Policy      Bandwidth Source   Current Util    Pps    Drops Backlog
+      gre1        WAN          9.5Mbps nhrp    7.12Mbps  75%    842       12  18.2kB
+      r1-eth0     LAN          100Mbps static  1.04Mbps   1%    120        0      0B
+
+      2 interfaces with QoS, 2 service-policies installed
+
 .. clicmd:: show qos interface [IFNAME] [json]
 
    Show the QoS bandwidth, service-policy and the classes installed on the
