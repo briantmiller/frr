@@ -2233,6 +2233,212 @@ DEFPY (show_qos_interface,
 }
 
 /*
+ * show qos summary
+ */
+
+/* "4.25M", "100k", "950": three significant digits and a unit prefix */
+static const char *qos_short_num(uint64_t v, const char *unit, char *buf, size_t len)
+{
+	if (v >= 1000000000ULL)
+		snprintf(buf, len, "%.3gG%s", v / 1e9, unit);
+	else if (v >= 1000000ULL)
+		snprintf(buf, len, "%.3gM%s", v / 1e6, unit);
+	else if (v >= 10000ULL)
+		snprintf(buf, len, "%.3gk%s", v / 1e3, unit);
+	else
+		snprintf(buf, len, "%" PRIu64 "%s", v, unit);
+
+	return buf;
+}
+
+static const char *qos_summary_source(const struct qos_bw_info *bwi)
+{
+	/* fit the column */
+	if (bwi->origin == QOS_BW_FROM_INTERFACE)
+		return "intf";
+	return qos_bw_origin2json(bwi);
+}
+
+/* Totals over the leaf classes, where the queues are */
+struct qos_summary_stats {
+	bool valid;	 /* statistics could be read */
+	bool rate_valid; /* every leaf class has a rate estimator */
+	uint64_t bps, pps, bytes, packets, drops, overlimits;
+	uint64_t backlog, qlen;
+};
+
+static void qos_summary_collect(const struct qos_hw *hw, struct qos_summary_stats *sum)
+{
+	struct qos_show_stats ss = {};
+	unsigned int i, leaves = 0;
+
+	memset(sum, 0, sizeof(*sum));
+	if (!hw || !hw->nclasses)
+		return;
+
+	ss.hw = hw;
+	ss.stats = XCALLOC(MTYPE_TMP, hw->nclasses * sizeof(*ss.stats));
+	ss.valid = XCALLOC(MTYPE_TMP, hw->nclasses * sizeof(*ss.valid));
+	if (kernel_tc_class_stats(hw->ifindex, qos_show_stats_cb, &ss) == 0) {
+		sum->valid = true;
+		sum->rate_valid = true;
+		for (i = 0; i < hw->nclasses; i++) {
+			const struct zebra_tc_class_stats *st = &ss.stats[i];
+
+			if (!hw->classes[i].leaf || !ss.valid[i])
+				continue;
+			leaves++;
+			sum->bytes += st->bytes;
+			sum->packets += st->packets;
+			sum->drops += st->drops;
+			sum->overlimits += st->overlimits;
+			sum->backlog += st->backlog;
+			sum->qlen += st->qlen;
+			if (st->rate_valid) {
+				sum->bps += st->bps;
+				sum->pps += st->pps;
+			} else {
+				sum->rate_valid = false;
+			}
+		}
+		if (!leaves)
+			sum->valid = sum->rate_valid = false;
+	}
+
+	XFREE(MTYPE_TMP, ss.stats);
+	XFREE(MTYPE_TMP, ss.valid);
+}
+
+#define QOS_SUMMARY_FMT "%-11s %-11s %8s %-7s %8s %4s %6s %8s %7s\n"
+
+static void qos_show_summary_if(struct vty *vty, struct interface *ifp, json_object *json,
+				unsigned int *count, unsigned int *installed)
+{
+	struct zebra_if *zif = ifp->info;
+	struct zebra_if_qos *qos = zif ? zif->qos : NULL;
+	const struct qos_hw *hw;
+	struct qos_bw_info bwi;
+	struct qos_summary_stats sum;
+	char bw[16], cur[16], util[8], pps[16], drops[24], backlog[16];
+
+	if (!qos || (!qos->service_policy[0] && !qos->bandwidth && !qos->detected))
+		return;
+
+	qos_if_bandwidth_info(ifp, qos, &bwi);
+	hw = qos->installed;
+	qos_summary_collect(hw, &sum);
+	(*count)++;
+	if (hw)
+		(*installed)++;
+
+	if (json) {
+		json_object *jif = json_object_new_object();
+
+		json_object_object_add(json, ifp->name, jif);
+		if (qos->service_policy[0])
+			json_object_string_add(jif, "servicePolicyOutput", qos->service_policy);
+		json_object_int_add(jif, "qosBandwidth", bwi.bps);
+		json_object_string_add(jif, "qosBandwidthSource", qos_bw_origin2json(&bwi));
+		json_object_boolean_add(jif, "installed", !!hw);
+		if (!hw) {
+			if (qos->reason[0])
+				json_object_string_add(jif, "reason", qos->reason);
+			return;
+		}
+		json_object_string_add(jif, "qdisc", hw->hfsc ? "hfsc" : "htb");
+		json_object_int_add(jif, "classes", hw->nclasses);
+		json_object_boolean_add(jif, "statistics", sum.valid);
+		if (!sum.valid)
+			return;
+		json_object_boolean_add(jif, "rateValid", sum.rate_valid);
+		if (sum.rate_valid) {
+			json_object_int_add(jif, "currentRate", sum.bps);
+			json_object_int_add(jif, "currentPps", sum.pps);
+			json_object_int_add(jif, "utilization", qos_percent(sum.bps, bwi.bps));
+		}
+		json_object_int_add(jif, "packets", sum.packets);
+		json_object_int_add(jif, "bytes", sum.bytes);
+		json_object_int_add(jif, "drops", sum.drops);
+		json_object_int_add(jif, "overlimits", sum.overlimits);
+		json_object_int_add(jif, "backlogBytes", sum.backlog);
+		json_object_int_add(jif, "backlogPackets", sum.qlen);
+		return;
+	}
+
+	if (*count == 1)
+		vty_out(vty, QOS_SUMMARY_FMT, "Interface", "Policy", "Bandwidth", "Source",
+			"Current", "Util", "Pps", "Drops", "Backlog");
+
+	qos_short_num(bwi.bps, "bps", bw, sizeof(bw));
+
+	if (!hw) {
+		vty_out(vty, "%-11s %-11s %8s %-7s %s\n", ifp->name,
+			qos->service_policy[0] ? qos->service_policy : "-", bw,
+			qos_summary_source(&bwi),
+			qos->service_policy[0] ? "not installed" : "no service-policy");
+		return;
+	}
+
+	if (sum.valid && sum.rate_valid) {
+		qos_short_num(sum.bps, "bps", cur, sizeof(cur));
+		snprintf(util, sizeof(util), "%u%%", qos_percent(sum.bps, bwi.bps));
+		qos_short_num(sum.pps, "", pps, sizeof(pps));
+	} else {
+		snprintf(cur, sizeof(cur), "-");
+		snprintf(util, sizeof(util), "-");
+		snprintf(pps, sizeof(pps), "-");
+	}
+	if (sum.valid) {
+		snprintf(drops, sizeof(drops), "%" PRIu64, sum.drops);
+		qos_short_num(sum.backlog, "B", backlog, sizeof(backlog));
+	} else {
+		snprintf(drops, sizeof(drops), "-");
+		snprintf(backlog, sizeof(backlog), "-");
+	}
+
+	vty_out(vty, QOS_SUMMARY_FMT, ifp->name, qos->service_policy, bw, qos_summary_source(&bwi),
+		cur, util, pps, drops, backlog);
+}
+
+DEFPY (show_qos_summary,
+       show_qos_summary_cmd,
+       "show qos [summary] [json$json]",
+       SHOW_STR
+       "Quality of Service\n"
+       "Summary of the interfaces with QoS configured\n"
+       JSON_STR)
+{
+	struct vrf *vrf;
+	struct interface *ifp;
+	json_object *json_out = json ? json_object_new_object() : NULL;
+	unsigned int count = 0, installed = 0;
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name)
+		FOR_ALL_INTERFACES (vrf, ifp)
+			qos_show_summary_if(vty, ifp, json_out, &count, &installed);
+
+	if (json_out) {
+		vty_json(vty, json_out);
+		return CMD_SUCCESS;
+	}
+
+	if (!count) {
+		vty_out(vty, "No interface has QoS configured\n");
+		return CMD_SUCCESS;
+	}
+
+	/*
+	 * Current and Pps are the kernel rate estimators (~4s average) summed
+	 * over the leaf classes; Util is Current against the QoS bandwidth;
+	 * Drops count since the policy was installed; Backlog is queued now.
+	 */
+	vty_out(vty, "\n%u interface%s with QoS, %u service-polic%s installed\n", count,
+		count == 1 ? "" : "s", installed, installed == 1 ? "y" : "ies");
+
+	return CMD_SUCCESS;
+}
+
+/*
  * show class-map interface
  */
 
@@ -2652,6 +2858,7 @@ void zebra_qos_init(void)
 	access_list_delete_hook(qos_acl_changed);
 
 	install_element(VIEW_NODE, &show_qos_interface_cmd);
+	install_element(VIEW_NODE, &show_qos_summary_cmd);
 	install_element(VIEW_NODE, &show_class_map_interface_cmd);
 
 	hook_register(zebra_dbw_changed, qos_dbw_changed);

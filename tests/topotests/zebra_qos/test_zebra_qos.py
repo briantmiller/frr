@@ -19,7 +19,7 @@ class) to traffic leaving r1-eth0.  The tests check:
 
 - the HTB qdisc / class hierarchy, rates, ceilings, priorities and pfifo
   queue limits zebra programs,
-- show commands and running configuration,
+- show commands and running configuration, including "show qos summary",
 - that traffic lands in the expected HTB class (needs cls_flower and
   act_gact in the kernel, skipped otherwise),
 - that a "qos bandwidth" change only updates the HTB classes in place,
@@ -487,6 +487,85 @@ def test_qos_show_statistics(tgen):
         return None
 
     wait_for(_idle, "rate estimate did not decay", count=20)
+
+
+def test_qos_show_summary(tgen):
+    "show qos [summary] lists the QoS interfaces with totals, within 80 columns"
+
+    r1 = tgen.gears["r1"]
+
+    # a second interface with QoS configured but no service-policy
+    r1.vtysh_multicmd("configure terminal\ninterface lo\nqos bandwidth 1mbps\n")
+
+    pid = start_udp_stream(r1, "192.0.2.1", "192.0.2.2", TOS["default"], 12)
+
+    def _summary():
+        data = r1.vtysh_cmd("show qos summary json", isjson=True)
+        if set(data) != {INTF, "lo"}:
+            return "interfaces {}".format(sorted(data))
+        lo = data["lo"]
+        if lo.get("installed") or lo.get("qosBandwidth") != 1000000:
+            return "lo: {}".format(lo)
+        sm = data[INTF]
+        want = {
+            "servicePolicyOutput": "PARENT",
+            "qosBandwidth": 20000000,
+            "qosBandwidthSource": "static",
+            "installed": True,
+            "qdisc": "htb",
+            "classes": len(EXPECTED_CLASSES_20M),
+            "statistics": True,
+            "rateValid": True,
+        }
+        have = {k: sm.get(k) for k in want}
+        if have != want:
+            return "{}: {} != {}".format(INTF, have, want)
+        # class-default runs at its 15mbps ceiling: 75% of 20mbps
+        if not 55 <= sm.get("utilization", 0) <= 85:
+            return "utilization {}%: {}".format(sm.get("utilization"), sm)
+        if sm.get("packets", 0) == 0 or sm.get("currentPps", 0) == 0:
+            return "no packets: {}".format(sm)
+        for key in ("drops", "overlimits", "backlogBytes", "backlogPackets"):
+            if key not in sm:
+                return "{} missing: {}".format(key, sm)
+        return None
+
+    try:
+        wait_for(_summary, "show qos summary json", count=15)
+
+        out = r1.vtysh_cmd("show qos summary")
+        logger.info("show qos summary:\n%s", out)
+        lines = out.splitlines()
+        assert all(len(l) <= 80 for l in lines), "wider than 80 columns:\n" + out
+        header = [l for l in lines if l.startswith("Interface ")]
+        assert header, out
+        for col in ("Policy", "Bandwidth", "Source", "Current", "Util", "Pps"):
+            assert col in header[0], "missing column {}:\n{}".format(col, out)
+        for col in ("Drops", "Backlog"):
+            assert col in header[0], "missing column {}:\n{}".format(col, out)
+        row = [l for l in lines if l.split()[:1] == [INTF]]
+        assert row, out
+        fields = row[0].split()
+        assert fields[1:4] == ["PARENT", "20Mbps", "static"], row[0]
+        assert fields[5].endswith("%"), row[0]
+        lo = [l for l in lines if l.split()[:1] == ["lo"]]
+        assert lo and "1Mbps" in lo[0] and "no service-policy" in lo[0], out
+        assert "2 interfaces with QoS, 1 service-policy installed" in out, out
+
+        # "show qos" is the summary
+        brief = r1.vtysh_cmd("show qos")
+        assert [l.split()[:4] for l in brief.splitlines() if l.strip()] == [
+            l.split()[:4] for l in lines if l.strip()
+        ], brief
+    finally:
+        stop_udp_stream(r1, pid)
+        r1.vtysh_multicmd("configure terminal\ninterface lo\nno qos bandwidth\n")
+
+    def _lo_gone():
+        data = r1.vtysh_cmd("show qos json", isjson=True)
+        return None if set(data) == {INTF} else "interfaces {}".format(sorted(data))
+
+    wait_for(_lo_gone, "lo still listed after removing its qos bandwidth")
 
 
 # (class-map, policy-map, HTB class, filters attached to, number of filters)
